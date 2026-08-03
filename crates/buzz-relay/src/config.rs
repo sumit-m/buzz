@@ -458,6 +458,15 @@ pub struct Config {
     pub git_max_repos_per_pubkey: u32,
     /// Maximum concurrent git subprocess operations. Default: 20.
     pub git_max_concurrent_ops: usize,
+    /// Bucket holding git objects. Defaults to the media bucket, which is what
+    /// every existing deployment has.
+    ///
+    /// Setting it to something else is the only way to make "reclamation can
+    /// never reach media" structural rather than a matter of the delete path
+    /// being careful about prefixes. Media is referenced by Blossom hashes in
+    /// events and by no git manifest, so anything that enumerated a shared
+    /// bucket and deleted the unreferenced would take out every upload.
+    pub git_s3_bucket: String,
     /// HMAC secret for git pre-receive hook callbacks.
     /// Used to authenticate internal policy endpoint requests.
     pub git_hook_hmac_secret: String,
@@ -986,6 +995,10 @@ impl Config {
             .map_err(get)?;
         let git_max_repos_per_pubkey = env.get(&settings::GIT_MAX_REPOS_PER_PUBKEY).map_err(get)?;
         let git_max_concurrent_ops = env.get(&settings::GIT_MAX_CONCURRENT_OPS).map_err(get)?;
+        let git_s3_bucket = env
+            .get(&settings::GIT_S3_BUCKET)
+            .map_err(get)?
+            .map_or_else(|| media.s3_bucket.clone(), |bucket| bucket.into_owned());
         let configured_hmac_secret = env.get(&settings::GIT_HOOK_HMAC_SECRET).map_err(get)?;
         // Reject explicitly-configured secrets that are too short. The
         // generated fallback is always 64 hex chars (32 bytes).
@@ -1198,6 +1211,7 @@ impl Config {
             git_pack_cache_max_concurrent_populations,
             git_max_repos_per_pubkey,
             git_max_concurrent_ops,
+            git_s3_bucket,
             git_hook_hmac_secret,
             push_enabled,
             push_executor_key_id,
@@ -1856,6 +1870,10 @@ mod tests {
         assert!(
             !config.serve_git_web_gui,
             "serve_git_web_gui should default to false"
+        );
+        assert_eq!(
+            config.git_s3_bucket, config.media.s3_bucket,
+            "git objects share the media bucket unless BUZZ_GIT_S3_BUCKET is set"
         );
         assert_eq!(
             config.media.s3_addressing_style,

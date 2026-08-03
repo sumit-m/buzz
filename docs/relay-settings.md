@@ -170,6 +170,7 @@ Read once at startup.
 | `BUZZ_GIT_PACK_CACHE_MAX_CONCURRENT_POPULATIONS` | `2` | Concurrent pack cache fills. |
 | `BUZZ_GIT_MAX_REPOS_PER_PUBKEY` | `100` | Repositories per pubkey. |
 | `BUZZ_GIT_MAX_CONCURRENT_OPS` | `20` | Concurrent git operations. |
+| `BUZZ_GIT_S3_BUCKET` | `not set` | Bucket for git objects; defaults to BUZZ_S3_BUCKET. |
 | `BUZZ_GIT_HOOK_HMAC_SECRET` | secret | Git hook HMAC secret, at least 32 characters; random when unset. |
 | `BUZZ_SERVE_GIT_WEB_GUI` | `false` | Serve the git web GUI. |
 

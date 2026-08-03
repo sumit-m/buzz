@@ -44,8 +44,9 @@ use tracing::{error, warn};
 
 use super::binding::{resolve_binding_tags, RepoBinding};
 use super::gate::{Counted, Decision};
-use super::hydrate::{get_verified_limited, load_pointer, HydrateError, MAX_MANIFEST_BYTES};
-use super::manifest::{pointer_key, Manifest};
+use super::hydrate::{load_pointer, HydrateError, MAX_MANIFEST_BYTES};
+use buzz_core::CommunityId;
+use super::manifest::{pointer_key, Manifest, RepoScope};
 use super::manifest_event::{build_ref_state_event, RefStateInputs};
 use super::store::{CasOutcome, ETag, GitStore, Precond};
 use crate::state::AppState;
@@ -625,8 +626,8 @@ pub(super) async fn committed_for_write(
     if cache.as_ref().is_some_and(|(_, digest, _)| *digest == row) {
         return Ok(cache.map(|(etag, digest, manifest)| (Some(etag), digest, manifest)));
     }
-    let manifest = read_manifest(store, repo, &row).await?;
-    if let Some(behind) = trails(store, repo, &manifest, cache.as_ref()).await? {
+    let manifest = read_manifest(store, tenant.community(), repo, &row).await?;
+    if let Some(behind) = trails(store, tenant.community(), repo, &manifest, cache.as_ref()).await? {
         let etag = cache.map(|(etag, _, _)| etag);
         let etag = if behind == CHAIN_HOPS {
             Some(advance(state, tenant, repo, etag.as_ref(), &row).await?)
@@ -671,7 +672,7 @@ pub(super) async fn committed_for_read(
         Ok(false) => {}
         Err(_) => warn!(repo = %repo, "git: adoption check failed; serving the committed row"),
     }
-    let manifest = read_manifest(store, repo, &row).await?;
+    let manifest = read_manifest(store, tenant.community(), repo, &row).await?;
     Ok(Some((row, manifest)))
 }
 
@@ -744,20 +745,22 @@ pub(crate) async fn adopt_before_governing(
 /// [`CHAIN_HOPS`] (lands whose cache writes were lost).
 async fn trails(
     store: &GitStore,
+    community: CommunityId,
     repo: &RepoCoordinate,
     row: &Manifest,
     cache: Option<&(ETag, String, Manifest)>,
 ) -> Result<Option<usize>, Response> {
     match cache {
-        None => depth(store, repo, row).await.map(Some),
-        Some((_, _, cached)) if cached.is_seed() => depth(store, repo, row).await.map(Some),
-        Some((_, digest, _)) => descends(store, repo, row, digest).await,
+        None => depth(store, community, repo, row).await.map(Some),
+        Some((_, _, cached)) if cached.is_seed() => depth(store, community, repo, row).await.map(Some),
+        Some((_, digest, _)) => descends(store, community, repo, row, digest).await,
     }
 }
 
 /// How many parents `from` has, up to [`CHAIN_HOPS`].
 async fn depth(
     store: &GitStore,
+    community: CommunityId,
     repo: &RepoCoordinate,
     from: &Manifest,
 ) -> Result<usize, Response> {
@@ -766,7 +769,7 @@ async fn depth(
         let Some(digest) = parent else {
             return Ok(hop);
         };
-        parent = read_manifest(store, repo, &digest).await?.parent;
+        parent = read_manifest(store, community, repo, &digest).await?.parent;
     }
     Ok(CHAIN_HOPS)
 }
@@ -774,6 +777,7 @@ async fn depth(
 /// Which of `from`'s first [`CHAIN_HOPS`] parents `ancestor` is, if any.
 async fn descends(
     store: &GitStore,
+    community: CommunityId,
     repo: &RepoCoordinate,
     from: &Manifest,
     ancestor: &str,
@@ -783,7 +787,7 @@ async fn descends(
         match parent {
             None => return Ok(None),
             Some(digest) if digest == ancestor => return Ok(Some(hop)),
-            Some(digest) => parent = read_manifest(store, repo, &digest).await?.parent,
+            Some(digest) => parent = read_manifest(store, community, repo, &digest).await?.parent,
         }
     }
     Ok(None)
@@ -802,7 +806,7 @@ async fn adopted(
     let Some((_, digest, manifest)) = cache else {
         return Ok(false);
     };
-    if descends(&state.git_store, repo, manifest, row)
+    if descends(&state.git_store, tenant.community(), repo, manifest, row)
         .await?
         .is_none()
     {
@@ -854,12 +858,16 @@ async fn row_manifest(
 
 async fn read_manifest(
     store: &GitStore,
+    community: CommunityId,
     repo: &RepoCoordinate,
     digest: &str,
 ) -> Result<Manifest, Response> {
     let read = async {
-        let key = format!("manifests/{digest}");
-        let bytes = get_verified_limited(store, &key, digest, MAX_MANIFEST_BYTES).await?;
+        // LOCAL DIVERGENCE (sumit-m/buzz): manifests live under the
+        // repository's own prefix.
+        let scope = RepoScope::new(community, &repo.owner, &repo.name)
+            .ok_or(HydrateError::InvalidPointer)?;
+        let (_, bytes) = store.get_manifest(&scope, digest, MAX_MANIFEST_BYTES).await?;
         let manifest = Manifest::from_bytes(&bytes)?;
         manifest.validate()?;
         Ok::<_, HydrateError>(manifest)

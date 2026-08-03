@@ -39,6 +39,7 @@ pub mod pack_cache;
 pub mod policy;
 pub(crate) mod reads;
 mod scan;
+pub mod reclaim;
 mod settings;
 pub mod store;
 pub mod transport;

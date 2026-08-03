@@ -2465,8 +2465,14 @@ async fn finalize_push_inner(
     // Steps 4-6: store the packs and manifest. They are content-addressed and
     // inert until the land commits them, so a lost lease here only means
     // nothing landed.
+    // LOCAL DIVERGENCE (sumit-m/buzz): objects live under the repo's own prefix.
+    let Some(scope) = super::manifest::RepoScope::new(ctx.tenant.community(), &ctx.owner, &ctx.repo_id)
+    else {
+        return (StatusCode::BAD_REQUEST, "invalid repository identity").into_response();
+    };
     let prepare = prepare_publish(
         &state.git_store,
+        &scope,
         ctx.repo_handle.path(),
         &ctx.parent_state,
         &workspace,
@@ -2560,6 +2566,9 @@ async fn finalize_push_inner(
         prepared.digest(),
     )
     .await;
+    // LOCAL DIVERGENCE (sumit-m/buzz): free what a compaction orphaned, once
+    // the land committed and the pointer cache names it.
+    prepared.reclaim(&state.git_store).await;
     let success = prepared.into_success();
     info!(
         owner = %ctx.owner,

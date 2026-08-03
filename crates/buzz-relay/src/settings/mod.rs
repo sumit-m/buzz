@@ -991,6 +991,12 @@ pub static GIT_MAX_CONCURRENT_OPS: Startup<usize> = startup(
     Parse::Lenient(20, exact),
     "Concurrent git operations.",
 );
+pub static GIT_S3_BUCKET: Startup<Option<Text>> = startup(
+    "BUZZ_GIT_S3_BUCKET",
+    GIT,
+    Parse::Lenient(None, nonblank),
+    "Bucket for git objects; defaults to BUZZ_S3_BUCKET.",
+);
 pub static GIT_HOOK_HMAC_SECRET: Startup<Option<Text>> = secret(
     "BUZZ_GIT_HOOK_HMAC_SECRET",
     GIT,
@@ -1882,6 +1888,7 @@ static STARTUP: &[&dyn StartupSetting] = &[
     &GIT_PACK_CACHE_MAX_CONCURRENT_POPULATIONS,
     &GIT_MAX_REPOS_PER_PUBKEY,
     &GIT_MAX_CONCURRENT_OPS,
+    &GIT_S3_BUCKET,
     &GIT_HOOK_HMAC_SECRET,
     &SERVE_GIT_WEB_GUI,
     &PUSH_ENABLED,

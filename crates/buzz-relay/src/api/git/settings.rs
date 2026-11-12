@@ -26,7 +26,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::{
-    manifest::{is_safe_refname, next_published_at, Manifest},
+    manifest::{digest_of_manifest_key, is_safe_refname, next_published_at, Manifest, RepoScope},
     store::{ETag, GitStore},
     transport::{authorize_git_read, deny_banned_git_principal, validate_repo_id},
 };
@@ -168,9 +168,12 @@ impl DefaultBranchSnapshot {
         manifest.parent = Some(self.digest.clone());
         manifest.validate().map_err(backend)?;
         let bytes = manifest.canonical_bytes().map_err(backend)?;
-        let key = store.put_manifest(&bytes).await.map_err(backend)?;
-        let digest = key
-            .strip_prefix("manifests/")
+        // LOCAL DIVERGENCE (sumit-m/buzz): manifests live under the
+        // repository's own prefix, not upstream's global `manifests/`.
+        let scope = RepoScope::new(self.tenant.community(), &self.repo.owner, &self.repo.name)
+            .ok_or_else(|| error(StatusCode::BAD_REQUEST, "invalid repository"))?;
+        let key = store.put_manifest(&scope, &bytes).await.map_err(backend)?;
+        let digest = digest_of_manifest_key(&key)
             .ok_or_else(|| backend("invalid manifest key"))?
             .to_string();
         Ok((digest, manifest))

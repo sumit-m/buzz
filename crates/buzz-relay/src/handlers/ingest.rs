@@ -698,7 +698,7 @@ fn required_scope_for_kind(kind: u32, event: &Event) -> Result<Scope, &'static s
         | KIND_FORUM_VOTE
         | KIND_FORUM_COMMENT => Ok(Scope::MessagesWrite),
         KIND_NIP29_PUT_USER | KIND_NIP29_REMOVE_USER | KIND_NIP29_DELETE_GROUP
-        | KIND_SOLO_MEMBER_ROLE => {
+        | buzz_core::kind::KIND_NIP29_CLEAR_GROUP | KIND_SOLO_MEMBER_ROLE => {
             Ok(Scope::AdminChannels)
         }
         // NIP-43: relay membership admin commands (9030–9032) + Buzz
@@ -963,6 +963,7 @@ pub(crate) fn requires_h_channel_scope(kind: u32) -> bool {
             | KIND_NIP29_EDIT_METADATA
             | KIND_NIP29_DELETE_EVENT
             | KIND_NIP29_DELETE_GROUP
+            | buzz_core::kind::KIND_NIP29_CLEAR_GROUP
             | KIND_NIP29_LEAVE_REQUEST
             | KIND_SOLO_MEMBER_ROLE
             // Huddle lifecycle events + guidelines
@@ -1584,6 +1585,9 @@ fn skips_membership_gate(kind: u32) -> bool {
             | KIND_NIP29_EDIT_METADATA
             | KIND_NIP29_DELETE_EVENT
             | KIND_NIP29_DELETE_GROUP
+            // LOCAL DIVERGENCE (sumit-m/buzz): clear channel (kind 9010); its
+            // validator is the authority, as for delete.
+            | buzz_core::kind::KIND_NIP29_CLEAR_GROUP
     )
 }
 

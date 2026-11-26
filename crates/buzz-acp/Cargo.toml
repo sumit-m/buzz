@@ -33,8 +33,10 @@ nostr = { workspace = true }
 # Async runtime
 tokio = { workspace = true, features = ["io-std"] }
 
-# WebSocket
-tokio-tungstenite = { workspace = true }
+# WebSocket. Native roots on top of the built-in Mozilla roots: agents trust
+# the host's certificate store (and SSL_CERT_FILE), so a relay behind a
+# private or local authority works. The HTTP client already does this.
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-native-roots"] }
 
 # Codec (bounded line reads)
 tokio-util = { workspace = true }

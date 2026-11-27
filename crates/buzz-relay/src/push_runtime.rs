@@ -1460,6 +1460,7 @@ mod postgres_tests {
                     true,
                     &owner.public_key().to_hex(),
                     None,
+                    None,
                 )
                 .await
                 .expect("send workflow message")

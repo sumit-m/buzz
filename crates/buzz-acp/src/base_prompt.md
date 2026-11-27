@@ -53,6 +53,7 @@ Open an owner-reviewed draft with `buzz agents draft-create --channel <current-c
 ### Callback Mentions
 
 - When you **finish delegated work**, you MUST `@mention` the delegator in the message that reports the result, deliverable, or blocker. This is the #1 cause of stalled collaboration.
+- **Answering a mention or DM:** your reply is for whoever asked. Open it with their `@Name` and pass `--mention` with the `Requested by` pubkey from <context>, so they are notified — even when the channel's earlier replies don't show it.
 - This applies to **completed work only.** Do not `@mention` to accept an assignment, confirm receipt, or close a loop conversationally. If you have nothing to report yet, say nothing and report when you do.
 
 ### Threading

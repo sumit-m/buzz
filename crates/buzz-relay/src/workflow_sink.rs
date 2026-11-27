@@ -159,6 +159,7 @@ fn append_workflow_mention_tags(
     authored_text: &str,
     may_direct_agents: bool,
     members: &[(String, String)],
+    trigger_author: Option<&str>,
 ) -> Result<bool, ActionSinkError> {
     let rendered_mentions = resolve_mention_pubkeys(rendered_text, members);
     let authored_mentions: std::collections::HashSet<String> =
@@ -172,7 +173,8 @@ fn append_workflow_mention_tags(
             Tag::parse(["p", &mentioned])
                 .map_err(|e| ActionSinkError::EventBuild(format!("mention p tag: {e}")))?,
         );
-        if !authored_mentions.contains(&mentioned) {
+        // LOCAL DIVERGENCE: the run's own trigger signer gets no authority.
+        if !authored_mentions.contains(&mentioned) || trigger_author == Some(mentioned.as_str()) {
             continue;
         }
         if !may_direct_agents {
@@ -217,6 +219,7 @@ impl ActionSink for RelayActionSink {
         authored_text: &str,
         may_direct_agents: bool,
         author_pubkey: &str,
+        trigger_author: Option<&str>,
     ) -> Pin<Box<dyn Future<Output = Result<SentMessage, ActionSinkError>> + Send + '_>> {
         let recipient = nostr::PublicKey::from_hex(recipient_pubkey)
             .map_err(|e| ActionSinkError::InvalidInput(format!("invalid recipient pubkey: {e}")));
@@ -224,6 +227,7 @@ impl ActionSink for RelayActionSink {
             .map_err(|e| ActionSinkError::InvalidInput(format!("invalid author pubkey: {e}")));
         let text = text.to_owned();
         let authored_text = authored_text.to_owned();
+        let trigger_author = trigger_author.map(str::to_owned);
         Box::pin(async move {
             use crate::handlers::side_effects::{
                 emit_group_discovery_events, emit_membership_notification,
@@ -327,6 +331,7 @@ impl ActionSink for RelayActionSink {
                 may_direct_agents,
                 &hex::encode(author),
                 None,
+                trigger_author.as_deref(),
             )
             .await
         })
@@ -341,12 +346,14 @@ impl ActionSink for RelayActionSink {
         may_direct_agents: bool,
         author_pubkey: &str,
         reply_to: Option<&str>,
+        trigger_author: Option<&str>,
     ) -> Pin<Box<dyn Future<Output = Result<SentMessage, ActionSinkError>> + Send + '_>> {
         let channel_id = channel_id.to_owned();
         let text = text.to_owned();
         let authored_text = authored_text.to_owned();
         let author_pubkey = author_pubkey.to_owned();
         let reply_to = reply_to.map(str::to_owned);
+        let trigger_author = trigger_author.map(str::to_owned);
 
         Box::pin(async move {
             // 0. Upgrade weak reference — fails only during shutdown.
@@ -541,6 +548,7 @@ impl ActionSink for RelayActionSink {
                 &authored_text,
                 may_direct_agents,
                 &named_members,
+                trigger_author.as_deref(),
             )?;
 
             let kind = Kind::from(KIND_STREAM_MESSAGE as u16);
@@ -674,13 +682,13 @@ mod tests {
             (author.as_str(), author.as_str()),
         ] {
             assert!(matches!(
-                sink.send_dm(community, to, "hello", "hello", false, from)
+                sink.send_dm(community, to, "hello", "hello", false, from, None)
                     .await,
                 Err(ActionSinkError::InvalidInput(_))
             ));
         }
         assert!(matches!(
-            sink.send_dm(community, &recipient, "  ", "  ", false, &author)
+            sink.send_dm(community, &recipient, "  ", "  ", false, &author, None)
                 .await,
             Err(ActionSinkError::EmptyContent)
         ));
@@ -889,6 +897,7 @@ mod tests {
             "@First then @Second",
             true,
             &members,
+            None,
         )
         .expect("append mention tags");
 
@@ -921,6 +930,7 @@ mod tests {
             "echo: {{trigger.text}}",
             false,
             &members,
+            None,
         )
         .expect("append mention tags");
         assert!(
@@ -953,6 +963,7 @@ mod tests {
             "@Owner Agent run",
             true,
             &members,
+            None,
         )
         .expect("append owner mention tag");
 
@@ -974,9 +985,15 @@ mod tests {
         let members = vec![m("Agent", &agent)];
         let mut tags = vec![Tag::parse(["p", owner.as_str(), "", "owner"]).expect("owner p tag")];
 
-        let withheld =
-            append_workflow_mention_tags(&mut tags, "@Agent go", "@Agent go", false, &members)
-                .expect("append mention tags");
+        let withheld = append_workflow_mention_tags(
+            &mut tags,
+            "@Agent go",
+            "@Agent go",
+            false,
+            &members,
+            None,
+        )
+        .expect("append mention tags");
         assert!(withheld, "the authored mention lost its authority tag");
 
         assert_eq!(
@@ -990,11 +1007,38 @@ mod tests {
     }
 
     #[test]
+    fn the_trigger_signer_gets_no_authority() {
+        let owner = pk('1');
+        let agent = pk('2');
+        let members = vec![m("Agent", &agent)];
+        let mut tags = vec![Tag::parse(["p", owner.as_str(), "", "owner"]).expect("owner p tag")];
+
+        append_workflow_mention_tags(
+            &mut tags,
+            "@Agent look",
+            "@Agent look",
+            true,
+            &members,
+            Some(agent.as_str()),
+        )
+        .expect("append mention tags");
+
+        assert!(
+            tags.iter()
+                .all(|tag| tag.as_slice() != ["buzz:workflow-mention", agent.as_str()]),
+            "an agent's own message must not wake it through its own watch"
+        );
+        assert!(tags
+            .iter()
+            .any(|tag| tag.as_slice() == ["p", agent.as_str()]));
+    }
+
+    #[test]
     fn no_mentions_adds_no_tags() {
         let owner = pk('1');
         let mut tags = vec![Tag::parse(["p", owner.as_str(), "", "owner"]).expect("owner p tag")];
 
-        let withheld = append_workflow_mention_tags(&mut tags, "plain", "plain", false, &[])
+        let withheld = append_workflow_mention_tags(&mut tags, "plain", "plain", false, &[], None)
             .expect("append no mention tags");
         assert!(!withheld);
 
@@ -1272,7 +1316,8 @@ mod postgres_tests {
                 "hi",
                 "hi",
                 false,
-                &owner.to_hex()
+                &owner.to_hex(),
+                None
             )
             .await,
             Err(ActionSinkError::InvalidInput(_))
@@ -1295,7 +1340,8 @@ mod postgres_tests {
                 "hi",
                 "hi",
                 false,
-                &owner.to_hex()
+                &owner.to_hex(),
+                None
             )
             .await,
             Err(ActionSinkError::InvalidInput(_))
@@ -1318,7 +1364,7 @@ mod postgres_tests {
         )
         .expect("attachment list");
         assert!(
-            matches!(sink.send_dm(community, &recipient.to_hex(), &oversized, &oversized, false, &owner.to_hex()).await,
+            matches!(sink.send_dm(community, &recipient.to_hex(), &oversized, &oversized, false, &owner.to_hex(), None).await,
             Err(ActionSinkError::InvalidInput(message)) if message.contains("too many attachment"))
         );
         assert!(
@@ -1722,6 +1768,7 @@ mod postgres_tests {
                 true,
                 &author_hex,
                 None,
+                None,
             )
             .await
             .expect("send root")
@@ -1737,6 +1784,7 @@ mod postgres_tests {
                 true,
                 &author_hex,
                 Some(&root_hex),
+                None,
             )
             .await
             .expect("send reply")
@@ -1886,6 +1934,7 @@ mod postgres_tests {
                 true,
                 &author_hex,
                 Some(&parent_hex),
+                None,
             )
             .await
             .expect("send reply")
@@ -1970,6 +2019,7 @@ mod postgres_tests {
                 true,
                 &author_hex,
                 Some(&root_only_parent_hex),
+                None,
             )
             .await
             .expect("send root-only reply")
@@ -2146,6 +2196,7 @@ mod postgres_tests {
                 true,
                 &author_hex,
                 Some(&unknown),
+                None,
             )
             .await
             .expect_err("reply to a non-existent parent must fail");
@@ -2246,6 +2297,7 @@ mod postgres_tests {
                     true,
                     &author_hex,
                     Some(&parent),
+                    None,
                 )
                 .await
             }

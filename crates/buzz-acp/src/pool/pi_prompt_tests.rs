@@ -76,6 +76,8 @@ async fn pi_composed_prompt_uses_meta_without_capability_negotiation() {
                 name: Some("channel"),
                 scope: None,
                 channel_type: None,
+                facts: None,
+                repositories: None,
             },
         )
         .await
@@ -96,6 +98,8 @@ async fn pi_composed_prompt_uses_meta_without_capability_negotiation() {
             agent_core: Some(core),
             huddle_instructions: Some("BUZZ_HUDDLE"),
             agent_canvas: Some(canvas),
+            agent_facts: None,
+            agent_repos: None,
         };
         let user = prepend_standing_for_legacy(2, &standing, "EVENT");
         for marker in [
@@ -281,6 +285,8 @@ async fn real_pi_preserves_buzz_prompt_and_launch_skills_on_restore() {
             name: None,
             scope: None,
             channel_type: None,
+            facts: None,
+            repositories: None,
         },
     )
     .await

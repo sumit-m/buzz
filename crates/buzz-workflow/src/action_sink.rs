@@ -70,6 +70,7 @@ pub trait ActionSink: Send + Sync {
         authored_text: &str,
         may_direct_agents: bool,
         author_pubkey: &str,
+        trigger_author: Option<&str>,
     ) -> Pin<Box<dyn Future<Output = Result<SentMessage, ActionSinkError>> + Send + '_>>;
 
     /// Post a message to a channel on behalf of a workflow owner.
@@ -92,6 +93,9 @@ pub trait ActionSink: Send + Sync {
     /// - `reply_to`: when `Some(event_id_hex)`, the message is posted as a
     ///   threaded reply to that event (NIP-10 root/reply tags + real thread
     ///   metadata); when `None`, it is a top-level channel message.
+    /// - `trigger_author`: hex pubkey of the event signer that started the
+    ///   run, if an event did; never given authority-bearing metadata (LOCAL
+    ///   DIVERGENCE, see `executor::event_signer`).
     ///
     /// Returns the sent message on success.
     #[allow(clippy::too_many_arguments)]
@@ -104,5 +108,6 @@ pub trait ActionSink: Send + Sync {
         may_direct_agents: bool,
         author_pubkey: &str,
         reply_to: Option<&str>,
+        trigger_author: Option<&str>,
     ) -> Pin<Box<dyn Future<Output = Result<SentMessage, ActionSinkError>> + Send + '_>>;
 }

@@ -558,6 +558,16 @@ pub fn cause_may_direct_agents(cause: Option<&RunCause>, owner_pubkey: &[u8]) ->
     }
 }
 
+/// The signer of the event that started a run, if an event did. LOCAL
+/// DIVERGENCE: a run's messages never direct that signer, so an agent's own
+/// message can't wake it through a watch it set (a loop).
+pub fn event_signer(cause: Option<&RunCause>) -> Option<String> {
+    match cause {
+        Some(RunCause::Event(pubkey)) => Some(hex::encode(pubkey)),
+        _ => None,
+    }
+}
+
 /// Why a `send_message` step withholds `buzz:workflow-mention` tags, in the
 /// order recorded in its trace: `cause` (not started by the owner or a timer),
 /// `steps` (the definition has a step other than `send_message` or `delay`),
@@ -707,6 +717,7 @@ pub async fn dispatch_action(
                             withheld_reasons.is_empty(),
                             &owner_pubkey_hex,
                             reply_to,
+                            event_signer(wf_run.cause.as_ref()).as_deref(),
                         )
                         .await
                         .map_err(WorkflowError::from)?;
@@ -778,6 +789,7 @@ pub async fn dispatch_action(
                             authored_text,
                             withheld_reasons.is_empty(),
                             &hex::encode(&workflow.owner_pubkey),
+                            event_signer(run.cause.as_ref()).as_deref(),
                         )
                         .await?;
                     let mut output = serde_json::json!({

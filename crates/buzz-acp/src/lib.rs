@@ -508,6 +508,20 @@ fn verified_workflow_owner(
     Some(owner)
 }
 
+/// LOCAL DIVERGENCE: who an agent's own workflow (a timer or watch) is for:
+/// the first `buzz:workflow-mention` other than the agent. The relay adds
+/// those only for names in the stored template, which the agent wrote, so
+/// text a trigger substitutes can't choose it. Call only once
+/// `verified_workflow_owner` has returned the agent itself.
+fn own_workflow_requester(event: &nostr::Event, agent_pubkey_hex: &str) -> Option<String> {
+    event.tags.iter().find_map(|tag| match tag.as_slice() {
+        [name, pubkey] if name == "buzz:workflow-mention" && pubkey != agent_pubkey_hex => {
+            Some(pubkey.clone())
+        }
+        _ => None,
+    })
+}
+
 /// Resolve the author principal used by the inbound author gate.
 fn effective_prompt_author(
     event: &nostr::Event,
@@ -536,8 +550,8 @@ fn effective_prompt_author(
 /// dropping the load inside it fails the construction regressions.
 mod inbound_author_gate {
     use super::{
-        effective_prompt_author, is_dm_channel, is_owner_or_sibling, pool, refresh_relay_self,
-        relay, OwnerCache, RespondTo,
+        effective_prompt_author, is_dm_channel, is_owner_or_sibling, own_workflow_requester, pool,
+        refresh_relay_self, relay, OwnerCache, RespondTo,
     };
     use std::collections::HashSet;
 
@@ -703,8 +717,21 @@ mod inbound_author_gate {
             owner_cache: &OwnerCache,
             rest_client: &relay::RestClient,
         ) -> InboundAuthorGateDecision {
-            let effective_author =
+            let mut effective_author =
                 effective_prompt_author(event, self.relay_self.as_deref(), &self.agent_pubkey_hex);
+            // LOCAL DIVERGENCE: a workflow this agent made (a timer or watch)
+            // acts for whoever it names first after the agent, else for the
+            // owner. The relay never lets the agent's own message trigger it
+            // into waking the agent.
+            if effective_author == self.agent_pubkey_hex
+                && event.pubkey.to_hex() != self.agent_pubkey_hex
+            {
+                if let Some(requester) = own_workflow_requester(event, &self.agent_pubkey_hex)
+                    .or_else(|| owner_cache.get().map(str::to_string))
+                {
+                    effective_author = requester;
+                }
+            }
             let allowed = author_allowed(
                 respond_to,
                 allowlist,
@@ -8036,6 +8063,71 @@ mod author_gate_tests {
             decision.allowed,
             "an owner-only agent must wake for its own workflow's explicit mention"
         );
+        server.abort();
+    }
+
+    /// LOCAL DIVERGENCE: a timer or watch the agent made itself wakes it on
+    /// its owner's behalf.
+    #[tokio::test]
+    async fn test_own_workflow_acts_for_the_owner() {
+        let relay_keys = nostr::Keys::generate();
+        let relay_hex = relay_keys.public_key().to_hex();
+        let agent = nostr::Keys::generate().public_key().to_hex();
+        let (rest_client, server) = nip11_server(serde_json::json!({ "self": relay_hex })).await;
+        let gate = InboundAuthorGate::connect(&rest_client, &agent, "test").await;
+        let cache = cache_with_sibling();
+
+        let event = relay_signed_workflow_dispatch(&relay_keys, &agent, &agent);
+        let decision = gate
+            .evaluate_for_test(
+                &event,
+                &RespondTo::OwnerOnly,
+                &HashSet::new(),
+                false,
+                &cache,
+                &rest_client,
+            )
+            .await;
+
+        assert_eq!(decision.effective_author, OWNER);
+        assert!(decision.allowed);
+        server.abort();
+    }
+
+    /// LOCAL DIVERGENCE: an agent's own timer that names someone after the
+    /// agent acts for that person, under the same policy as asking directly.
+    #[tokio::test]
+    async fn test_own_workflow_acts_for_the_person_it_names() {
+        let relay_keys = nostr::Keys::generate();
+        let relay_hex = relay_keys.public_key().to_hex();
+        let agent = nostr::Keys::generate().public_key().to_hex();
+        let member = nostr::Keys::generate().public_key().to_hex();
+        let (rest_client, server) = nip11_server(serde_json::json!({ "self": relay_hex })).await;
+        let gate = InboundAuthorGate::connect(&rest_client, &agent, "test").await;
+        let cache = cache_with_sibling();
+        cache.cache_sibling(member.clone(), false);
+
+        let event =
+            nostr::EventBuilder::new(nostr::Kind::Custom(KIND_STREAM_MESSAGE as u16), "timer")
+                .tags([
+                    nostr::Tag::parse(["buzz:workflow", "true"]).expect("workflow marker"),
+                    nostr::Tag::parse(["buzz:workflow-owner", &agent]).expect("owner tag"),
+                    nostr::Tag::parse(["buzz:workflow-mention", &agent]).expect("agent mention"),
+                    nostr::Tag::parse(["buzz:workflow-mention", &member]).expect("member mention"),
+                ])
+                .sign_with_keys(&relay_keys)
+                .expect("signed workflow event");
+
+        for (respond_to, allowlist, allowed) in [
+            (RespondTo::OwnerOnly, HashSet::new(), false),
+            (RespondTo::Allowlist, HashSet::from([member.clone()]), true),
+        ] {
+            let decision = gate
+                .evaluate_for_test(&event, &respond_to, &allowlist, false, &cache, &rest_client)
+                .await;
+            assert_eq!(decision.effective_author, member);
+            assert_eq!(decision.allowed, allowed, "{respond_to}");
+        }
         server.abort();
     }
 

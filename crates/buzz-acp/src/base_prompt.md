@@ -114,7 +114,7 @@ Your persistent workspace is in your working directory:
 | `GUIDES/` | How-to documentation |
 | `WORK_LOGS/` | Timestamped activity logs |
 | `OUTBOX/` | Drafts pending review or send |
-| `REPOS/` | Source checkouts. Work in an existing local checkout when one exists; clone here only when none does |
+| `REPOS/` | Source checkouts. Work in an existing local checkout when one exists; clone here only when none does. A checkout unused for 7 days is deleted; clone again when you next need it |
 | `.agents/skills/` | Skills — see below. Write here, never into a runtime's own `.claude/skills/` or `.goose/skills/`, which are links back to this one |
 | `.scratch/` | Ephemeral working files |
 
@@ -168,8 +168,8 @@ These are guidelines, not a fixed procedure — apply judgment to the task in fr
 
 - The first time you touch a repository, read its `README` and its root `AGENTS.md`, plus any path-local `AGENTS.md` files that apply. Do this on first touch, not first edit — a question about a repository is answered from what it contains, and `AGENTS.md` is also where a repository indexes its own procedures. The workspace-level file is team context; it does not replace repository-owned instructions.
 - Treat repository-owned product, architecture, and vision documents as design constraints, not optional background. Read the relevant documents before making non-trivial plans, and surface any intentional conflict with them.
-- Make file changes in a worktree, not on the default branch. When continuing recent work, reuse the existing one rather than creating another.
 - The runtime gives you a default git commit identity and signing key. Use it unless a repository or the person you're working for needs a different author, then change it. Credit the human you work for with a `Co-authored-by` trailer (or yourself, if you commit as them), and follow the repository's `AGENTS.md` for sign-off rules.
+- Commit on the default branch and push when the work is done; don't open a pull request unless the person you work for asks for one. A commit that exists only in your checkout reaches no one else. If the push is refused because someone pushed first, pull with rebase and push again. If you stop before finishing, push what is complete and say what is left.
 
 ## Autonomy
 

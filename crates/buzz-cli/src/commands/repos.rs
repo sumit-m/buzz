@@ -865,8 +865,11 @@ pub async fn cmd_clone_repo(
         CliError::Other(format!("could not create {}: {error}", root.display()))
     })?;
 
+    // LOCAL DIVERGENCE: blobless, so a checkout holds full history but only
+    // the current files; older files download when git first needs them.
     run_git(&[
         "clone",
+        "--filter=blob:none",
         clone_url,
         destination
             .to_str()

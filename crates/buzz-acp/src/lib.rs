@@ -4629,8 +4629,19 @@ fn is_owner_control_command(
     agent_pubkey_hex: &str,
 ) -> bool {
     kind_u32 == KIND_STREAM_MESSAGE
-        && event.content.trim() == command
+        && without_leading_mentions(&event.content) == command
         && event_mentions_agent(event, agent_pubkey_hex)
+}
+
+/// The message text after any leading `@name` or `nostr:` mentions: clients
+/// write the agent's mention into the text (`@opus !rotate`), and the `p`
+/// tag, checked separately, is what names the agent.
+fn without_leading_mentions(content: &str) -> String {
+    content
+        .split_whitespace()
+        .skip_while(|word| word.starts_with('@') || word.starts_with("nostr:"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 // ── signal_in_flight_task ─────────────────────────────────────────────────────
@@ -6872,6 +6883,22 @@ mod owner_control_command_tests {
         let event = make_event(KIND_STREAM_MESSAGE, " !rotate ", Some(&agent));
         assert!(is_owner_control_command(
             &event,
+            KIND_STREAM_MESSAGE,
+            "!rotate",
+            &agent
+        ));
+
+        // As a client writes it, with the agent's mention in the text.
+        let mentioned = make_event(KIND_STREAM_MESSAGE, "@opus  !rotate", Some(&agent));
+        assert!(is_owner_control_command(
+            &mentioned,
+            KIND_STREAM_MESSAGE,
+            "!rotate",
+            &agent
+        ));
+        let worded = make_event(KIND_STREAM_MESSAGE, "@opus please !rotate", Some(&agent));
+        assert!(!is_owner_control_command(
+            &worded,
             KIND_STREAM_MESSAGE,
             "!rotate",
             &agent

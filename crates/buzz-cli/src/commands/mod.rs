@@ -7,6 +7,8 @@ pub mod emoji;
 pub(crate) mod event_output;
 pub mod facts;
 pub mod feed;
+// LOCAL DIVERGENCE (sumit-m/buzz): Folders.
+pub mod folders;
 pub mod gifs;
 pub mod git_thread;
 pub mod governance;

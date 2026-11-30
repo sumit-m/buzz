@@ -10,6 +10,7 @@ mod edit_routing;
 mod engram_fetch;
 mod facts_fetch;
 mod filter;
+mod folders;
 mod isolated_execution;
 mod observer;
 mod pool;

@@ -1987,6 +1987,16 @@ fn append_project_home(s: &mut String, channel_info: Option<&PromptChannelInfo>,
     ));
 }
 
+/// Append the channel's Folders (shared, unversioned directories), if any.
+fn append_folders(s: &mut String, channel_info: Option<&PromptChannelInfo>, channel_id: Uuid) {
+    if let Some(line) =
+        crate::folders::context_line(channel_id, channel_info.map(|ci| ci.name.as_str()))
+    {
+        s.push('\n');
+        s.push_str(&line);
+    }
+}
+
 /// Format a `<context>` section from the resolved session scope and turn routing.
 ///
 /// `reply_anchor` is the pre-resolved `--reply-to` target (see
@@ -2047,6 +2057,7 @@ fn format_context_hints(
              Requested by: {requested_by}\n\
              {ctx_hint}"
         );
+        append_folders(&mut s, channel_info, channel_id);
         // If this is a DM reply, include thread structural info as supplementary.
         if let Some(ref root) = thread_tags.root_event_id {
             s.push_str(&format!("\nThread root: {root}"));
@@ -2092,6 +2103,7 @@ fn format_context_hints(
         );
         append_channel_description(&mut s, channel_info);
         append_project_home(&mut s, channel_info, channel_id);
+        append_folders(&mut s, channel_info, channel_id);
         s.push_str(&format!("\nThread root: {root}"));
         if let Some(ref parent) = thread_tags.parent_event_id {
             if parent != root {
@@ -2143,6 +2155,7 @@ fn format_context_hints(
         // hint that follows is about this turn's context, not the channel.
         append_channel_description(&mut s, channel_info);
         append_project_home(&mut s, channel_info, channel_id);
+        append_folders(&mut s, channel_info, channel_id);
         s.push_str(&format!("\n{ctx_hint}"));
         append_top_level_reply_instruction(&mut s);
         crate::prompt_framing::semantic_section("context", &s)

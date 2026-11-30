@@ -28,7 +28,7 @@ A Buzz repository can be bound to a channel; its tasks (issues) and reviews (pul
 - To add a codebase: `buzz repos create --id <id> --name "…" --channel <current-channel-uuid>`. `mkdir` in `REPOS/` is not a Buzz repository.
 - To add a task: `buzz issues create --channel <current-channel-uuid> --subject "…" --content "…"` uses the repository you created for this channel. For a repository someone else created, pass `--repo-owner <hex> --repo-id <id>` instead. Session todos and markdown plans are not tasks.
 
-A Folder is a shared directory bound to a channel, for data that doesn't belong in git, such as large or binary files that change a little at a time. `<context>` lists the channel's Folders (`Folders: #channel · name = path`). Read and write them with ordinary file tools; subfolders are fine. A Folder has no history and no git: what you delete or overwrite is gone.
+A Folder is a shared directory bound to a channel, for data that does not need version control. `buzz --format compact folders list --channel <current-channel-uuid>` lists the channel's Folders, each with its path on disk. Read and write inside them with ordinary file tools; subfolders are fine. A Folder has no history and no git: what you delete or overwrite is gone.
 
 `buzz pr open`, `buzz issues create` and `buzz repos create` return a `link` field (a `buzz://` link). When you announce that work in a channel message, include the `link` value verbatim; Buzz opens it in the repository view. Do not invent HTTPS URLs for Buzz-hosted repos; the `link` field and the `clone` URL are the only shareable references.
 

@@ -1,10 +1,13 @@
-//! Folders bound to the turn's channel: shared, unversioned directories a
+//! Folders bound to the session's channel: shared, unversioned directories a
 //! host lists in a registry (`BUZZ_FOLDERS`, JSON `{"folders": [{community,
 //! name, channel}]}`) under a root (`BUZZ_FOLDERS_ROOT`), as
 //! `<root>/<community>/<name>`. The community is the relay's host. Without
 //! `BUZZ_FOLDERS` there are none.
-
-use std::path::Path;
+//!
+//! LOCAL DIVERGENCE. As with repositories (`repos_probe.rs`), a new channel
+//! session whose channel has Folders gets a constant section saying so and
+//! naming `buzz folders list`, which returns them; no names are listed, so
+//! nothing goes stale and nothing per-turn is repeated.
 
 use serde::Deserialize;
 use uuid::Uuid;
@@ -38,52 +41,43 @@ fn plain(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
-/// `Folders: #channel · name = path; …` for the channel's Folders, sorted by
-/// name; `None` when it has none.
-fn render(
-    registry: &str,
-    relay: &str,
-    root: &Path,
-    channel_id: Uuid,
-    channel_name: Option<&str>,
-) -> Option<String> {
-    let registry: Registry = serde_json::from_str(registry).ok()?;
-    let community = community_of(relay)?;
+/// Whether the channel has a Folder in this community.
+fn has_folders(registry: &str, relay: &str, channel_id: Uuid) -> bool {
+    let Ok(registry) = serde_json::from_str::<Registry>(registry) else {
+        return false;
+    };
+    let Some(community) = community_of(relay) else {
+        return false;
+    };
     let channel = channel_id.to_string();
-    let label = channel_name
-        .map(|name| name.trim_start_matches('#').replace(['\n', '\r', ';', '='], " "))
-        .filter(|name| !name.trim().is_empty())
-        .unwrap_or_else(|| channel.clone());
-    let mut names: Vec<&str> = registry
+    registry
         .folders
         .iter()
-        .filter(|f| f.community == community && f.channel == channel && plain(&f.name))
-        .map(|f| f.name.as_str())
-        .collect();
-    names.sort_unstable();
-    names.dedup();
-    if names.is_empty() {
-        return None;
-    }
-    let listed: Vec<String> = names
-        .iter()
-        .map(|name| {
-            format!(
-                "#{label} · {name} = {}",
-                root.join(&community).join(name).display()
-            )
-        })
-        .collect();
-    Some(format!("Folders: {}", listed.join("; ")))
+        .any(|f| f.community == community && f.channel == channel && plain(&f.name))
 }
 
-/// The line for this turn's channel, from the environment buzz-agents sets.
-pub fn context_line(channel_id: Uuid, channel_name: Option<&str>) -> Option<String> {
-    let registry = std::env::var_os("BUZZ_FOLDERS")?;
-    let text = std::fs::read_to_string(registry).ok()?;
-    let relay = std::env::var("BUZZ_RELAY_URL").ok()?;
-    let root = std::env::var_os("BUZZ_FOLDERS_ROOT").unwrap_or_else(|| "/srv/buzz-folders".into());
-    render(&text, &relay, Path::new(&root), channel_id, channel_name)
+/// Whether the channel has Folders, from the environment buzz-agents sets.
+/// A local file read: it can't delay a reply.
+pub(crate) fn channel_has_folders(channel_id: Uuid) -> bool {
+    let (Some(registry), Ok(relay)) = (
+        std::env::var_os("BUZZ_FOLDERS"),
+        std::env::var("BUZZ_RELAY_URL"),
+    ) else {
+        return false;
+    };
+    std::fs::read_to_string(registry).is_ok_and(|text| has_folders(&text, &relay, channel_id))
+}
+
+/// The section for a channel that has Folders: when to look, and the
+/// command that names them. A constant but for the channel id.
+pub(crate) fn folders_section(channel_id: Uuid) -> String {
+    let section = format!(
+        "This channel has Folders bound to it. When saving, reading or looking for files \
+         for this channel, or concluding that a file isn't here, look in them.\n\n\
+         `buzz --format compact folders list --channel {channel_id}` names them and gives \
+         each one's path. Use the paths it prints; don't guess them."
+    );
+    crate::prompt_framing::semantic_section("folders", &section)
 }
 
 #[cfg(test)]
@@ -95,40 +89,27 @@ mod tests {
     fn registry() -> String {
         format!(
             r#"{{"folders": [
-                {{"community": "buzz.example.org", "name": "exports", "channel": "{CHANNEL}"}},
                 {{"community": "buzz.example.org", "name": "data", "channel": "{CHANNEL}"}},
                 {{"community": "buzz.example.org", "name": "other", "channel": "22222222-2222-2222-2222-222222222222"}},
-                {{"community": "elsewhere.org", "name": "theirs", "channel": "{CHANNEL}"}}
+                {{"community": "elsewhere.org", "name": "theirs", "channel": "33333333-3333-3333-3333-333333333333"}}
             ]}}"#
         )
     }
 
     #[test]
-    fn lists_this_channels_folders_channel_first() {
-        let line = render(
-            &registry(),
-            "wss://buzz.example.org",
-            Path::new("/srv/buzz-folders"),
-            CHANNEL.parse().unwrap(),
-            Some("research"),
-        )
-        .unwrap();
-        assert_eq!(
-            line,
-            "Folders: #research · data = /srv/buzz-folders/buzz.example.org/data; \
-             #research · exports = /srv/buzz-folders/buzz.example.org/exports"
-        );
+    fn only_a_channel_with_folders_here_has_them() {
+        let here = "wss://buzz.example.org";
+        assert!(has_folders(&registry(), here, CHANNEL.parse().unwrap()));
+        assert!(!has_folders(&registry(), here, Uuid::nil()));
+        let theirs = "33333333-3333-3333-3333-333333333333".parse().unwrap();
+        assert!(!has_folders(&registry(), here, theirs));
+        assert!(!has_folders("not json", here, CHANNEL.parse().unwrap()));
     }
 
     #[test]
-    fn a_channel_without_folders_gets_no_line() {
-        assert!(render(
-            &registry(),
-            "wss://buzz.example.org",
-            Path::new("/srv/buzz-folders"),
-            Uuid::nil(),
-            Some("general"),
-        )
-        .is_none());
+    fn the_section_names_the_command_for_this_channel() {
+        let section = folders_section(CHANNEL.parse().unwrap());
+        assert!(section.starts_with("<folders>"));
+        assert!(section.contains(&format!("folders list --channel {CHANNEL}")));
     }
 }

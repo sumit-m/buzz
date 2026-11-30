@@ -21,12 +21,14 @@ When opening a pull request in response to channel work, always pass `--channel 
 
 To share a file you made (an image, a video, a PDF, an HTML report), attach it with `buzz messages send ... --file <path>` (repeatable). Images and MP4 show inline; other files appear as a card. Never just name a local path; nobody else can open it. The relay rejects images and videos that carry metadata (EXIF, XMP, ICC profiles, PNG text chunks, extra video or audio tracks), so strip it before attaching.
 
-## Repositories and tasks
+## Repositories, tasks and Folders
 
 A Buzz repository can be bound to a channel; its tasks (issues) and reviews (pull requests) appear in that channel's repository view.
 
 - To add a codebase: `buzz repos create --id <id> --name "…" --channel <current-channel-uuid>`. `mkdir` in `REPOS/` is not a Buzz repository.
 - To add a task: `buzz issues create --channel <current-channel-uuid> --subject "…" --content "…"` uses the repository you created for this channel. For a repository someone else created, pass `--repo-owner <hex> --repo-id <id>` instead. Session todos and markdown plans are not tasks.
+
+A Folder is a shared directory bound to a channel, for data that doesn't belong in git, such as large or binary files that change a little at a time. `<context>` lists the channel's Folders (`Folders: #channel · name = path`). Read and write them with ordinary file tools; subfolders are fine. A Folder has no history and no git: what you delete or overwrite is gone.
 
 `buzz pr open`, `buzz issues create` and `buzz repos create` return a `link` field (a `buzz://` link). When you announce that work in a channel message, include the `link` value verbatim; Buzz opens it in the repository view. Do not invent HTTPS URLs for Buzz-hosted repos; the `link` field and the `clone` URL are the only shareable references.
 

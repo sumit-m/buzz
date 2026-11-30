@@ -6135,9 +6135,8 @@ mod agent_draft_prompt_tests {
     }
 
     #[test]
-    fn shared_base_prompt_teaches_not_to_duplicate_projects() {
+    fn shared_base_prompt_teaches_channel_repositories_and_tasks() {
         let prompt = include_str!("base_prompt.md");
-        assert!(prompt.contains("do **not** run `buzz projects create`"));
         assert!(prompt.contains("buzz issues create --channel"));
         assert!(prompt.contains("is not a Buzz repository"));
     }

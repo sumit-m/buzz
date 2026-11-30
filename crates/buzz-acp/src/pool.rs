@@ -2894,12 +2894,19 @@ pub async fn run_prompt_task(
                     pending_facts = Some((scope.clone(), section));
                 }
             }
-            if needs_repos
-                && !is_dm
-                && crate::repos_probe::channel_has_repositories(cid, &ctx.rest_client).await
-            {
-                pending_repos =
-                    Some((scope.clone(), crate::repos_probe::repositories_section(cid)));
+            // LOCAL DIVERGENCE: the channel's Folders ride with its
+            // repositories, in the same per-session slot (folders.rs).
+            if needs_repos && !is_dm {
+                let repositories =
+                    crate::repos_probe::channel_has_repositories(cid, &ctx.rest_client)
+                        .await
+                        .then(|| crate::repos_probe::repositories_section(cid));
+                let folders = crate::folders::channel_has_folders(cid)
+                    .then(|| crate::folders::folders_section(cid));
+                let sections: Vec<String> = [repositories, folders].into_iter().flatten().collect();
+                if !sections.is_empty() {
+                    pending_repos = Some((scope.clone(), sections.join("\n\n")));
+                }
             }
         }
     }

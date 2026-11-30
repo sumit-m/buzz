@@ -348,6 +348,10 @@ enum Cmd {
     /// Announce and discover git repositories (NIP-34)
     #[command(subcommand)]
     Repos(ReposCmd),
+    // LOCAL DIVERGENCE (sumit-m/buzz): Folders, the server's shared directories.
+    /// List the Folders bound to a channel (local, no relay connection needed)
+    #[command(subcommand)]
+    Folders(FoldersCmd),
     /// Create and manage multi-repo projects (NIP-MP)
     #[command(subcommand)]
     Projects(ProjectsCmd),
@@ -1856,6 +1860,17 @@ pub enum NotesCmd {
     },
 }
 
+/// LOCAL DIVERGENCE (sumit-m/buzz): `buzz folders` (commands/folders.rs).
+#[derive(Subcommand)]
+pub enum FoldersCmd {
+    /// List the channel's Folders, each with its path on disk
+    List {
+        /// Channel UUID
+        #[arg(long)]
+        channel: String,
+    },
+}
+
 #[derive(Subcommand)]
 pub enum ReposCmd {
     /// Announce a git repository (NIP-34)
@@ -2859,6 +2874,10 @@ pub(crate) async fn connect(
 }
 
 async fn run(cli: Cli) -> Result<(), CliError> {
+    // LOCAL DIVERGENCE (sumit-m/buzz): Folders are local too.
+    if let Cmd::Folders(FoldersCmd::List { ref channel }) = cli.command {
+        return commands::folders::cmd_list(channel, cli.relay.as_deref());
+    }
     // Pack commands are local-only — no relay connection needed.
     if let Cmd::Pack(ref sub) = cli.command {
         return match sub {
@@ -2919,7 +2938,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Cmd::Mem(sub) => commands::mem::dispatch(sub, &client).await,
         Cmd::Moderation(sub) => commands::moderation::dispatch(sub, &client, &cli.format).await,
         Cmd::Raw(sub) => commands::raw::dispatch(sub, &client).await,
-        Cmd::Pack(_) | Cmd::Auth(_) => unreachable!("handled above"),
+        Cmd::Pack(_) | Cmd::Auth(_) | Cmd::Folders(_) => unreachable!("handled above"),
     }
 }
 
@@ -3195,6 +3214,8 @@ mod tests {
             "emoji",
             "facts",
             "feed",
+            // LOCAL DIVERGENCE (sumit-m/buzz): Folders.
+            "folders",
             "gifs",
             "huddles",
             "issues",

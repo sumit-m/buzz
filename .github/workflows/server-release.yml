@@ -11,6 +11,9 @@ name: Server release
 on:
   push:
     tags: ["server-*"]
+  # A rescue when the tag push started nothing: run it on the tag
+  # (gh workflow run "Server release" --ref <tag>).
+  workflow_dispatch:
 
 permissions:
   contents: write

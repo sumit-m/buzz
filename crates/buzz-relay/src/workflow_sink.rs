@@ -2128,6 +2128,7 @@ mod postgres_tests {
                 true,
                 &author_hex,
                 Some(&parent_event.id.to_hex()),
+                None,
             )
             .await
             .expect("send reply")

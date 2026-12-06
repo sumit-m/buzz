@@ -2150,6 +2150,7 @@ pub async fn purge_deleted_event(
         "DELETE FROM moderation_reports WHERE community_id = $1 AND target_event_id = ANY($2)",
         "DELETE FROM moderation_actions WHERE community_id = $1 AND target_event_id = ANY($2)",
     ] {
+        // scope-lint: manual: every statement in the list filters community_id = $1
         sqlx::query(statement)
             .bind(community_id.as_uuid())
             .bind(&doomed)
@@ -2222,6 +2223,7 @@ pub async fn hard_delete_channel_events(
         "UPDATE workflows SET channel_id = NULL \
          WHERE community_id = $1 AND channel_id = $2",
     ] {
+        // scope-lint: manual: every statement in the list filters community_id = $1
         sqlx::query(statement)
             .bind(community_id.as_uuid())
             .bind(channel_id)
@@ -2261,6 +2263,7 @@ pub async fn hard_delete_channel_events(
         "DELETE FROM push_wake_outbox WHERE community_id = $1 AND event_id = ANY($2)",
         "DELETE FROM push_match_queue WHERE community_id = $1 AND event_id = ANY($2)",
     ] {
+        // scope-lint: manual: every statement in the list filters community_id = $1
         sqlx::query(statement)
             .bind(community_id.as_uuid())
             .bind(&notification_ids)
@@ -2330,6 +2333,7 @@ pub async fn clear_channel_events(
         "DELETE FROM moderation_actions WHERE community_id = $1 AND target_event_id = ANY($2)",
         "DELETE FROM events WHERE community_id = $1 AND id = ANY($2)",
     ] {
+        // scope-lint: manual: every statement in the list filters community_id = $1
         sqlx::query(statement)
             .bind(community_id.as_uuid())
             .bind(&doomed)

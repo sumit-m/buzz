@@ -3784,10 +3784,13 @@ async fn deleting_a_repo_coordinate_takes_its_satellite_events() {
     ];
     for (kind, coordinate, content) in satellites {
         assert!(
-            db.insert_event(community, &event(kind, coordinate, content), None)
-                .await
-                .expect("insert satellite")
-                .1
+            db.insert_event(
+                crate::Scope::Home(community),
+                &event(kind, coordinate, content)
+            )
+            .await
+            .expect("insert satellite")
+            .1
         );
     }
 
@@ -3842,7 +3845,7 @@ async fn hard_deleting_a_channel_leaves_no_members_or_read_frontiers() {
     let owner = vec![7_u8; 32];
     let channel = db
         .create_channel(
-            community,
+            crate::Scope::Home(community),
             "doomed",
             ChannelType::Stream,
             ChannelVisibility::Open,
@@ -3860,7 +3863,7 @@ async fn hard_deleting_a_channel_leaves_no_members_or_read_frontiers() {
         .await
         .expect("seed read account");
     let mut writer = db
-        .begin_event_write_transaction(community)
+        .begin_event_write_transaction(crate::WriteScope::Community(community))
         .await
         .expect("admit child seed");
     sqlx::query(
@@ -3930,7 +3933,7 @@ async fn clearing_a_channel_destroys_only_its_messages() {
     for name in ["cleared", "spared"] {
         let channel = db
             .create_channel(
-                community,
+                crate::Scope::Home(community),
                 name,
                 ChannelType::Stream,
                 ChannelVisibility::Open,
@@ -3952,7 +3955,7 @@ async fn clearing_a_channel_destroys_only_its_messages() {
             .expect("sign");
         let db = &db;
         async move {
-            db.insert_event(community, &event, Some(channel))
+            db.insert_event(crate::Scope::Channel(community, channel), &event)
                 .await
                 .expect("insert");
         }
@@ -4002,7 +4005,7 @@ async fn media_becomes_unused_when_its_messages_go() {
     let owner = keys.public_key().to_bytes().to_vec();
     let channel = db
         .create_channel(
-            community,
+            crate::Scope::Home(community),
             "media",
             ChannelType::Stream,
             ChannelVisibility::Open,
@@ -4015,11 +4018,11 @@ async fn media_becomes_unused_when_its_messages_go() {
         .id;
     let [attached, loose, profile, foreign] = ["a1", "b2", "c3", "d4"].map(|seed| seed.repeat(32));
     for sha in [&attached, &loose, &profile] {
-        db.record_media_upload(community, sha, &owner)
+        db.record_media_upload(crate::Scope::Home(community), sha, &owner)
             .await
             .expect("record upload");
     }
-    db.record_media_upload(other, &loose, &owner)
+    db.record_media_upload(crate::Scope::Home(other), &loose, &owner)
         .await
         .expect("record upload elsewhere");
 
@@ -4035,7 +4038,7 @@ async fn media_becomes_unused_when_its_messages_go() {
         ])
         .sign_with_keys(&keys)
         .expect("sign message");
-    db.insert_event(community, &message, Some(channel))
+    db.insert_event(crate::Scope::Channel(community, channel), &message)
         .await
         .expect("insert message");
     let avatar = EventBuilder::new(
@@ -4044,7 +4047,7 @@ async fn media_becomes_unused_when_its_messages_go() {
     )
     .sign_with_keys(&keys)
     .expect("sign profile");
-    db.insert_event(community, &avatar, None)
+    db.insert_event(crate::Scope::Home(community), &avatar)
         .await
         .expect("insert profile");
 

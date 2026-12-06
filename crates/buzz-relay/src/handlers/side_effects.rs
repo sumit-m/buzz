@@ -1124,9 +1124,18 @@ pub async fn validate_admin_event(
         }
         9010 => {
             // LOCAL DIVERGENCE — CLEAR_GROUP: destroys other people's messages,
-            // so the same authority as kind:9002's privileged changes.
-            if actor_has_channel_authority(state, tenant.community(), channel_id, &actor_bytes)
-                .await?
+            // so the same authority as kind:9002's privileged changes; in a
+            // DM, where everyone is a member, any of its people.
+            let dm_member = channel.channel_type == "dm"
+                && state
+                    .db
+                    .get_members(Scope::Channel(tenant.community(), channel_id))
+                    .await?
+                    .iter()
+                    .any(|m| m.pubkey == actor_bytes);
+            if dm_member
+                || actor_has_channel_authority(state, tenant.community(), channel_id, &actor_bytes)
+                    .await?
             {
                 Ok(())
             } else {

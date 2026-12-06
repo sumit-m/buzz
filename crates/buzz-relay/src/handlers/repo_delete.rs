@@ -139,7 +139,7 @@ pub async fn delete_repository(
     match state
         .db
         .soft_delete_by_coordinate(
-            community,
+            buzz_db::Scope::Community(community),
             KIND_GIT_REPO_STATE as i32,
             &relay_pubkey,
             repo_id,
@@ -182,7 +182,7 @@ pub async fn delete_repository(
     //    cannot free a name a different owner holds.
     match state
         .db
-        .release_repo_name(community, repo_id, owner_hex)
+        .release_repo_name(buzz_db::Scope::Home(community), repo_id, owner_hex)
         .await
     {
         Ok(0) => {}

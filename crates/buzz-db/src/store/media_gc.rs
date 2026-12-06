@@ -63,6 +63,7 @@ impl Db {
             "DELETE FROM media_uploaders WHERE community_id = $1 AND sha256 = $2",
             "DELETE FROM media_publications WHERE community_id = $1 AND sha256 = $2",
         ] {
+            // scope-lint: manual: every statement in the list filters community_id = $1
             sqlx::query(statement)
                 .bind(community_id.as_uuid())
                 .bind(sha256)

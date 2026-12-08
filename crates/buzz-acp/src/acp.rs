@@ -595,6 +595,7 @@ impl AcpClient {
                 // LOCAL DIVERGENCE (sumit-m/buzz): `opencode acp`, `grok agent`.
                 "opencode" => Some(StandardAdapterKind::OpenCode),
                 "grok" => Some(StandardAdapterKind::Grok),
+                "imagine-agent" => Some(StandardAdapterKind::Imagine),
                 _ => None,
             };
         cmd.envs(launch_env.iter().cloned());
@@ -5108,6 +5109,27 @@ sleep 1"#,
         assert_eq!(usage.turn_total_tokens, Some(68_106));
         assert_eq!(usage.turn_cache_read_tokens, Some(27_776));
         assert_eq!(usage.turn_cost_usd, None);
+    }
+
+    #[tokio::test]
+    async fn imagine_cost_update_makes_a_cost_only_record() {
+        let mut client = spawn_inert_client().await;
+        client.standard_adapter = Some(StandardAdapterKind::Imagine);
+        client.notify_session_spawned("imagine-session");
+        for (total, turn) in [(0.85, 0.85), (1.05, 0.2)] {
+            client.standard_usage.begin_turn("imagine-session");
+            client.handle_session_update(&standard_cost_update("imagine-session", total));
+            client
+                .parse_prompt_response(
+                    "imagine-session",
+                    &serde_json::json!({"stopReason": "end_turn"}),
+                )
+                .unwrap();
+            let usage = client.take_turn_usage().expect("cost-only usage");
+            assert!(usage.delta_reliable);
+            assert!((usage.turn_cost_usd.unwrap() - turn).abs() < 1e-9);
+            assert_eq!(usage.turn_input_tokens, None);
+        }
     }
 
     #[tokio::test]

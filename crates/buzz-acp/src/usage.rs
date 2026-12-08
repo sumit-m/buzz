@@ -254,13 +254,34 @@ pub(crate) struct PromptResponseUsage {
     pub output_tokens: u64,
     pub total_tokens: u64,
     pub cached_read_tokens: Option<u64>,
+    /// LOCAL DIVERGENCE (sumit-m/buzz): Grok names it `cacheCreationTokens`.
+    #[serde(alias = "cacheCreationTokens")]
     pub cached_write_tokens: Option<u64>,
+    /// LOCAL DIVERGENCE (sumit-m/buzz): reasoning tokens, which OpenCode
+    /// reports apart from `outputTokens`; billed as output.
+    #[serde(default)]
+    pub thought_tokens: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StandardAdapterKind {
     Claude,
     Codex,
+    // LOCAL DIVERGENCE (sumit-m/buzz): OpenCode sends the standard prompt
+    // usage and a session-cumulative `usage_update` cost. Grok sends no cost
+    // and puts the turn's usage, summed over its model calls, in the
+    // response's `_meta.usage`, its input counting cache reads and its
+    // output counting reasoning.
+    OpenCode,
+    Grok,
+}
+
+impl StandardAdapterKind {
+    /// LOCAL DIVERGENCE (sumit-m/buzz): adapters whose `usage_update` cost is
+    /// a session-cumulative USD total.
+    pub(crate) fn reports_cost(self) -> bool {
+        matches!(self, Self::Claude | Self::OpenCode)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -325,15 +346,34 @@ impl StandardUsageTracker {
 
         let (inclusive_input, output_tokens, total_tokens, cache_read, cache_write) = match prompt {
             Some((_, usage, adapter)) => {
-                let inclusive_input = usage
-                    .input_tokens
-                    .checked_add(usage.cached_read_tokens.unwrap_or(0))
-                    .and_then(|input| input.checked_add(usage.cached_write_tokens.unwrap_or(0)));
-                let total_tokens =
-                    (adapter == StandardAdapterKind::Codex).then_some(usage.total_tokens);
+                let inclusive_input = if adapter == StandardAdapterKind::Grok {
+                    Some(usage.input_tokens)
+                } else {
+                    usage
+                        .input_tokens
+                        .checked_add(usage.cached_read_tokens.unwrap_or(0))
+                        .and_then(|input| input.checked_add(usage.cached_write_tokens.unwrap_or(0)))
+                };
+                // LOCAL DIVERGENCE (sumit-m/buzz): OpenCode and Grok report a
+                // provider total; OpenCode keeps reasoning out of its output.
+                let separate_thoughts = adapter == StandardAdapterKind::OpenCode;
+                let total_tokens = matches!(
+                    adapter,
+                    StandardAdapterKind::Codex
+                        | StandardAdapterKind::OpenCode
+                        | StandardAdapterKind::Grok
+                )
+                .then_some(usage.total_tokens);
+                let output_tokens = if separate_thoughts {
+                    usage
+                        .output_tokens
+                        .checked_add(usage.thought_tokens.unwrap_or(0))
+                } else {
+                    Some(usage.output_tokens)
+                };
                 (
                     inclusive_input,
-                    inclusive_input.map(|_| usage.output_tokens),
+                    inclusive_input.and(output_tokens),
                     inclusive_input.and(total_tokens),
                     inclusive_input.and(usage.cached_read_tokens),
                     inclusive_input.and(usage.cached_write_tokens),

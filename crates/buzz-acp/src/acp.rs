@@ -592,6 +592,9 @@ impl AcpClient {
                     Some(StandardAdapterKind::Claude)
                 }
                 "codex" | "codex-acp" => Some(StandardAdapterKind::Codex),
+                // LOCAL DIVERGENCE (sumit-m/buzz): `opencode acp`, `grok agent`.
+                "opencode" => Some(StandardAdapterKind::OpenCode),
+                "grok" => Some(StandardAdapterKind::Grok),
                 _ => None,
             };
         cmd.envs(launch_env.iter().cloned());
@@ -1941,7 +1944,11 @@ impl AcpClient {
     /// Claude. Unlike Goose's payload, `used`/`size` are context occupancy and
     /// are intentionally not mapped to token accounting.
     fn handle_standard_usage_update(&mut self, msg: &serde_json::Value) {
-        if self.standard_adapter != Some(StandardAdapterKind::Claude) {
+        // LOCAL DIVERGENCE (sumit-m/buzz): OpenCode's and Grok's cost too.
+        if !self
+            .standard_adapter
+            .is_some_and(StandardAdapterKind::reports_cost)
+        {
             return;
         }
         let session_id = match msg
@@ -2100,11 +2107,16 @@ impl AcpClient {
     ) -> Result<StopReason, AcpError> {
         let stop_reason = self.parse_stop_reason(result)?;
         if let Some(adapter) = self.standard_adapter {
-            match serde_json::from_value::<PromptResponseUsage>(result["usage"].clone()) {
+            // LOCAL DIVERGENCE (sumit-m/buzz): Grok's usage is in `_meta`.
+            let usage = match adapter {
+                StandardAdapterKind::Grok => &result["_meta"]["usage"],
+                _ => &result["usage"],
+            };
+            match serde_json::from_value::<PromptResponseUsage>(usage.clone()) {
                 Ok(usage) => self
                     .standard_usage
                     .record_prompt_usage(session_id, usage, adapter),
-                Err(_) if result.get("usage").is_some() => tracing::debug!(
+                Err(_) if !usage.is_null() => tracing::debug!(
                     target: "acp::usage",
                     "session/prompt response contained malformed standard usage"
                 ),
@@ -5051,6 +5063,51 @@ sleep 1"#,
         );
         assert_eq!(usage.cumulative_input_tokens, None);
         assert_eq!(usage.cumulative_output_tokens, None);
+    }
+
+    // LOCAL DIVERGENCE (sumit-m/buzz): OpenCode's and Grok's usage.
+    #[tokio::test]
+    async fn opencode_prompt_usage_counts_reasoning_as_output_with_cost() {
+        let mut client = spawn_inert_client().await;
+        client.standard_adapter = Some(StandardAdapterKind::OpenCode);
+        client.notify_session_spawned("opencode-session");
+        client.standard_usage.begin_turn("opencode-session");
+        client.handle_session_update(&standard_cost_update("opencode-session", 0.105));
+        let mut response = prompt_response_usage(205, 629, 94_100, Some(71_700), None);
+        response["usage"]["thoughtTokens"] = serde_json::json!(871);
+        client
+            .parse_prompt_response("opencode-session", &response)
+            .unwrap();
+
+        let usage = client.take_turn_usage().expect("prompt usage");
+        assert_eq!(usage.turn_input_tokens, Some(71_905));
+        assert_eq!(usage.turn_output_tokens, Some(1_500));
+        assert_eq!(usage.turn_total_tokens, Some(94_100));
+        assert_eq!(usage.turn_cache_read_tokens, Some(71_700));
+        assert_eq!(usage.turn_cost_usd, Some(0.105));
+    }
+
+    #[tokio::test]
+    async fn grok_meta_usage_is_inclusive_and_has_no_cost() {
+        let mut client = spawn_inert_client().await;
+        client.standard_adapter = Some(StandardAdapterKind::Grok);
+        client.notify_session_spawned("grok-session");
+        client.standard_usage.begin_turn("grok-session");
+        client.handle_session_update(&standard_cost_update("grok-session", 0.5));
+        let response = serde_json::json!({"stopReason": "end_turn", "_meta": {"usage": {
+            "inputTokens": 67_240, "outputTokens": 866, "totalTokens": 68_106,
+            "cachedReadTokens": 27_776, "cacheCreationTokens": 0, "reasoningTokens": 712,
+        }}});
+        client
+            .parse_prompt_response("grok-session", &response)
+            .unwrap();
+
+        let usage = client.take_turn_usage().expect("prompt usage");
+        assert_eq!(usage.turn_input_tokens, Some(67_240));
+        assert_eq!(usage.turn_output_tokens, Some(866));
+        assert_eq!(usage.turn_total_tokens, Some(68_106));
+        assert_eq!(usage.turn_cache_read_tokens, Some(27_776));
+        assert_eq!(usage.turn_cost_usd, None);
     }
 
     #[tokio::test]

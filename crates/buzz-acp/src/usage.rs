@@ -274,13 +274,16 @@ pub(crate) enum StandardAdapterKind {
     // output counting reasoning.
     OpenCode,
     Grok,
+    // LOCAL DIVERGENCE (sumit-m/buzz): our imagine-agent (Grok Imagine)
+    // reports only its estimated cost, as a cumulative `usage_update`.
+    Imagine,
 }
 
 impl StandardAdapterKind {
     /// LOCAL DIVERGENCE (sumit-m/buzz): adapters whose `usage_update` cost is
     /// a session-cumulative USD total.
     pub(crate) fn reports_cost(self) -> bool {
-        matches!(self, Self::Claude | Self::OpenCode)
+        matches!(self, Self::Claude | Self::OpenCode | Self::Imagine)
     }
 }
 

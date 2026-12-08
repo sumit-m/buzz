@@ -131,8 +131,12 @@ fn agent_error_from_json(error: &serde_json::Value) -> AcpError {
 }
 
 fn build_initialize_params() -> serde_json::Value {
+    build_initialize_params_for(2)
+}
+
+fn build_initialize_params_for(protocol_version: u32) -> serde_json::Value {
     serde_json::json!({
-        "protocolVersion": 2,
+        "protocolVersion": protocol_version,
         "clientCapabilities": build_client_capabilities(),
         "clientInfo": {
             "name": "buzz-acp",
@@ -691,7 +695,17 @@ impl AcpClient {
         // Requesting version 2 is an intentional temporary pin — we are squatting
         // on ACP v2 ahead of the upstream ACP RFD. Revisit when that RFD merges.
         let params = build_initialize_params();
-        let result = self.send_request("initialize", params).await?;
+        let result = match self.send_request("initialize", params).await {
+            // LOCAL DIVERGENCE (sumit-m/buzz): adapters on the final ACP v2
+            // (codex-acp 2.x) refuse this draft-v2 initialize as invalid
+            // params but still speak v1, so ask again for v1.
+            Err(AcpError::AgentError { code: -32602, .. }) => {
+                tracing::info!(target: "acp::init", "v2 initialize refused; asking for v1");
+                self.send_request("initialize", build_initialize_params_for(1))
+                    .await?
+            }
+            other => other?,
+        };
         self.steering_supported = result
             .pointer("/_meta/steering/supported")
             .and_then(|v| v.as_bool())
@@ -2354,7 +2368,11 @@ pub fn extract_permission_modes(result: &serde_json::Value) -> Vec<serde_json::V
 /// Empty when the model does not support effort — the adapter omits the entry
 /// entirely rather than sending an empty list.
 pub fn extract_effort_levels(result: &serde_json::Value) -> Vec<serde_json::Value> {
-    extract_config_option_values(result, EFFORT_CONFIG_ID)
+    // LOCAL DIVERGENCE (sumit-m/buzz): found by its `thought_level` category,
+    // as applying an effort already does: codex-acp calls it
+    // `reasoning_effort`.
+    let config_id = extract_thought_level_config_id(result);
+    extract_config_option_values(result, config_id.as_deref().unwrap_or(EFFORT_CONFIG_ID))
 }
 
 /// Extract `SessionModelState` (unstable path) from a `session/new` result.
@@ -3164,6 +3182,14 @@ mod tests {
         );
         // Labels are the adapter's own, never ours.
         assert_eq!(levels[2]["name"].as_str(), Some("Max"));
+
+        // codex-acp's id for the same category.
+        let codex = serde_json::json!({ "configOptions": [{
+            "id": "reasoning_effort",
+            "category": "thought_level",
+            "options": [{ "value": "low" }, { "value": "ultra" }]
+        }]});
+        assert_eq!(super::extract_effort_levels(&codex).len(), 2);
     }
 
     #[test]
@@ -4662,6 +4688,22 @@ sleep 1"#,
     /// Test 1a: an adapter advertising `_meta.steering.supported: true`
     /// (claude-agent-acp `src/acp-agent.ts:1444`, codex-acp
     /// `src/CodexAcpServer.ts:247`) is recorded as steering-capable.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn initialize_falls_back_to_v1_when_v2_is_refused() {
+        let mut client = spawn_script(
+            r#"read -r _v2
+echo '{"jsonrpc":"2.0","id":0,"error":{"code":-32602,"message":"Invalid params"}}'
+read -r V1
+case "$V1" in *'"protocolVersion":1'*) ;; *) exit 1 ;; esac
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}'
+sleep 1"#,
+        )
+        .await;
+        let result = client.initialize().await.expect("v1 initialize");
+        assert_eq!(result["protocolVersion"].as_u64(), Some(1));
+    }
+
     #[tokio::test]
     async fn initialize_records_steering_supported_when_advertised() {
         let supported = steering_supported_after_initialize(

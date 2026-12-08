@@ -595,7 +595,7 @@ impl AcpClient {
                 // LOCAL DIVERGENCE (sumit-m/buzz): `opencode acp`, `grok agent`.
                 "opencode" => Some(StandardAdapterKind::OpenCode),
                 "grok" => Some(StandardAdapterKind::Grok),
-                "imagine-agent" => Some(StandardAdapterKind::Imagine),
+                "imagine-agent" | "mage-agent" => Some(StandardAdapterKind::Media),
                 _ => None,
             };
         cmd.envs(launch_env.iter().cloned());
@@ -5112,9 +5112,9 @@ sleep 1"#,
     }
 
     #[tokio::test]
-    async fn imagine_cost_update_makes_a_cost_only_record() {
+    async fn media_cost_update_makes_a_cost_only_record() {
         let mut client = spawn_inert_client().await;
-        client.standard_adapter = Some(StandardAdapterKind::Imagine);
+        client.standard_adapter = Some(StandardAdapterKind::Media);
         client.notify_session_spawned("imagine-session");
         for (total, turn) in [(0.85, 0.85), (1.05, 0.2)] {
             client.standard_usage.begin_turn("imagine-session");
@@ -5130,6 +5130,18 @@ sleep 1"#,
             assert!((usage.turn_cost_usd.unwrap() - turn).abs() < 1e-9);
             assert_eq!(usage.turn_input_tokens, None);
         }
+        // mage's unlimited mode: a $0 turn is still a turn.
+        client.notify_session_spawned("mage-session");
+        client.standard_usage.begin_turn("mage-session");
+        client.handle_session_update(&standard_cost_update("mage-session", 0.0));
+        client
+            .parse_prompt_response(
+                "mage-session",
+                &serde_json::json!({"stopReason": "end_turn"}),
+            )
+            .unwrap();
+        let usage = client.take_turn_usage().expect("zero-cost usage");
+        assert_eq!(usage.turn_cost_usd, Some(0.0));
     }
 
     #[tokio::test]

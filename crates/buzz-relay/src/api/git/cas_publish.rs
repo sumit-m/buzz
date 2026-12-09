@@ -1172,7 +1172,8 @@ async fn cas_publish_inner(
     options: PublishOptions,
 ) -> Result<CasSuccess, CasError> {
     let scope = repo_scope(ctx, owner, repo)?;
-    let prepared = prepare_inner(store, &scope, repo_path, parent_state, workspace, options).await?;
+    let prepared =
+        prepare_inner(store, &scope, repo_path, parent_state, workspace, options).await?;
     let pkey = scope.pointer_key();
     match prepared.put_pointer(store, &pkey, parent_state).await? {
         CasOutcome::Won(_new_etag) => {

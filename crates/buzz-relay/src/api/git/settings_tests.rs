@@ -4958,11 +4958,13 @@ mod external_infra {
 
     /// Every pack key in the test bucket.
     async fn pack_keys(bucket: &s3::Bucket) -> std::collections::BTreeSet<String> {
-        let pages = bucket.list("packs/".into(), None).await.unwrap();
+        // LOCAL DIVERGENCE (sumit-m/buzz): packs live under each repo's prefix.
+        let pages = bucket.list("repos/".into(), None).await.unwrap();
         pages
             .into_iter()
             .flat_map(|p| p.contents)
             .map(|o| o.key)
+            .filter(|key| super::super::super::manifest::is_pack_key(key))
             .collect()
     }
 
@@ -5513,7 +5515,9 @@ mod external_infra {
             .git_store
             .put_pointer(
                 &pointer,
-                super::super::super::manifest::digest_of_manifest_key(&key).unwrap().as_bytes(),
+                super::super::super::manifest::digest_of_manifest_key(&key)
+                    .unwrap()
+                    .as_bytes(),
                 Precond::IfMatch(etag),
             )
             .await
@@ -6660,7 +6664,8 @@ mod external_infra {
         )
         .await
         .unwrap();
-        let digest = super::super::super::manifest::digest_of_manifest_key(&published.manifest_key).unwrap();
+        let digest =
+            super::super::super::manifest::digest_of_manifest_key(&published.manifest_key).unwrap();
         (published.manifest, digest.to_owned())
     }
 
@@ -6778,7 +6783,9 @@ mod external_infra {
                 .git_store
                 .put_pointer(
                     &pointer,
-                    super::super::super::manifest::digest_of_manifest_key(&key).unwrap().as_bytes(),
+                    super::super::super::manifest::digest_of_manifest_key(&key)
+                        .unwrap()
+                        .as_bytes(),
                     super::super::super::store::Precond::IfMatch(etag),
                 )
                 .await
@@ -7076,7 +7083,11 @@ mod external_infra {
             "a failed check refuses the enable and names the repository: {reason}"
         );
         assert_eq!(row(&f).await.as_deref(), Some(m0.as_str()));
-        f.state.git_store.put_manifest(&f.scope(), &bytes).await.unwrap();
+        f.state
+            .git_store
+            .put_manifest(&f.scope(), &bytes)
+            .await
+            .unwrap();
         let (_, retried) = try_govern(&f, &f.owner, "floor", EMPTY_FLOOR).await;
         retried.unwrap();
         let write = committed_for_write(&f.state, &f.tenant, &repo)
@@ -7289,7 +7300,7 @@ mod external_infra {
         super::super::super::manifest::Manifest::from_bytes(
             &f.state
                 .git_store
-                .get(&format!("manifests/{digest}"))
+                .get(&format!("{}/{digest}", f.scope().manifests_prefix()))
                 .await
                 .unwrap(),
         )

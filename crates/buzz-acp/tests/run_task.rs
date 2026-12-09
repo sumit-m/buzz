@@ -231,7 +231,9 @@ fn file_and_stdin_run_one_fresh_equipped_session_without_service() {
             .iter()
             .filter(|v| v["method"] == "session/set_config_option")
             .collect();
-        for expected in ["chosen", "high", "bypassPermissions"] {
+        // LOCAL DIVERGENCE (sumit-m/buzz): no default permission mode; only
+        // one the operator picks is set.
+        for expected in ["chosen", "high"] {
             assert!(
                 options.iter().any(|v| v["params"]["value"] == expected),
                 "missing {expected}: {wire:?}"

@@ -600,6 +600,7 @@ impl AcpClient {
                 "opencode" => Some(StandardAdapterKind::OpenCode),
                 "grok" => Some(StandardAdapterKind::Grok),
                 "imagine-agent" | "mage-agent" => Some(StandardAdapterKind::Media),
+                "gpt-image-agent" => Some(StandardAdapterKind::Media),
                 _ => None,
             };
         cmd.envs(launch_env.iter().cloned());

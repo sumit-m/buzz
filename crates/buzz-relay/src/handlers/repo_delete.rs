@@ -178,11 +178,11 @@ pub async fn delete_repository(
 
     // 4. The name reservation. Last: while it is held, the coordinate cannot be
     //    claimed by anyone else, which is what makes an interrupted delete safe
-    //    to re-run. `release_repo_name` is already scoped to the owner, so it
+    //    to re-run. `purge_repo_name` is already scoped to the owner, so it
     //    cannot free a name a different owner holds.
     match state
         .db
-        .release_repo_name(buzz_db::Scope::Home(community), repo_id, owner_hex)
+        .purge_repo_name(buzz_db::Scope::Home(community), repo_id, owner_hex)
         .await
     {
         Ok(0) => {}

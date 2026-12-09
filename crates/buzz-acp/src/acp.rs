@@ -229,6 +229,27 @@ pub struct AcpClient {
     /// readable thinking unless asked; set only when the CLI the adapter runs
     /// is new enough to accept `--thinking-display`.
     claude_thinking_summaries: bool,
+    // LOCAL DIVERGENCE (sumit-m/buzz): extra roots the agent may write to.
+    additional_directories: Vec<String>,
+}
+
+// LOCAL DIVERGENCE (sumit-m/buzz): `session/new` `additionalDirectories`,
+// absolute paths the adapter widens its sandbox's writable roots by, from
+// `BUZZ_ACP_ADDITIONAL_DIRECTORIES` (separated like PATH).
+const ADDITIONAL_DIRECTORIES_ENV: &str = "BUZZ_ACP_ADDITIONAL_DIRECTORIES";
+
+fn additional_directories_from_env() -> Vec<String> {
+    parse_additional_directories(std::env::var_os(ADDITIONAL_DIRECTORIES_ENV).as_deref())
+}
+
+fn parse_additional_directories(value: Option<&std::ffi::OsStr>) -> Vec<String> {
+    value
+        .map(std::env::split_paths)
+        .into_iter()
+        .flatten()
+        .filter(|path| path.is_absolute())
+        .filter_map(|path| path.to_str().map(str::to_owned))
+        .collect()
 }
 
 /// Recursively merge `overlay` into `base`, with `overlay` winning on scalar/shape
@@ -643,6 +664,7 @@ impl AcpClient {
             standard_usage: StandardUsageTracker::default(),
             standard_adapter,
             claude_thinking_summaries,
+            additional_directories: additional_directories_from_env(),
         })
     }
 
@@ -756,6 +778,9 @@ impl AcpClient {
             "cwd": cwd,
             "mcpServers": mcp_servers,
         });
+        if !self.additional_directories.is_empty() {
+            params["additionalDirectories"] = serde_json::json!(self.additional_directories);
+        }
         match system_prompt {
             Some(SystemPromptTransport::Field(sp)) => {
                 params["systemPrompt"] = serde_json::Value::String(sp.to_owned());
@@ -4166,6 +4191,34 @@ mod tests {
         assert!(
             received["params"].get("_meta").is_none(),
             "_meta should be absent entirely, not an empty object or null"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_new_full_sends_additional_directories_when_set() {
+        let script = r#"
+            read -t 2 _init
+            echo '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"agentCapabilities":{}}}'
+            read -t 2 REQ
+            echo '{"jsonrpc":"2.0","id":1,"result":{"sessionId":"ses_test","_receivedRequest":'"$REQ"'}}'
+            sleep 1
+        "#;
+        let mut client = spawn_script(script).await;
+        client.additional_directories =
+            parse_additional_directories(Some(std::ffi::OsStr::new("/srv/folders:relative")));
+        client
+            .initialize()
+            .await
+            .expect("initialize should succeed");
+
+        let resp = client
+            .session_new_full("/tmp", vec![], None, None)
+            .await
+            .expect("session_new_full should succeed");
+
+        assert_eq!(
+            resp.raw["_receivedRequest"]["params"]["additionalDirectories"],
+            serde_json::json!(["/srv/folders"])
         );
     }
 

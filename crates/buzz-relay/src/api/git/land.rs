@@ -45,12 +45,12 @@ use tracing::{error, warn};
 use super::binding::{resolve_binding_tags, RepoBinding};
 use super::gate::{Counted, Decision};
 use super::hydrate::{load_pointer, HydrateError, MAX_MANIFEST_BYTES};
-use buzz_core::CommunityId;
 use super::manifest::{pointer_key, Manifest, RepoScope};
 use super::manifest_event::{build_ref_state_event, RefStateInputs};
 use super::store::{CasOutcome, ETag, GitStore, Precond};
 use crate::state::AppState;
 use buzz_conformance::git_land::{self as trace, LandAction, LandGuard, LandStep, LandTracer};
+use buzz_core::CommunityId;
 
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";
 
@@ -627,7 +627,8 @@ pub(super) async fn committed_for_write(
         return Ok(cache.map(|(etag, digest, manifest)| (Some(etag), digest, manifest)));
     }
     let manifest = read_manifest(store, tenant.community(), repo, &row).await?;
-    if let Some(behind) = trails(store, tenant.community(), repo, &manifest, cache.as_ref()).await? {
+    if let Some(behind) = trails(store, tenant.community(), repo, &manifest, cache.as_ref()).await?
+    {
         let etag = cache.map(|(etag, _, _)| etag);
         let etag = if behind == CHAIN_HOPS {
             Some(advance(state, tenant, repo, etag.as_ref(), &row).await?)
@@ -752,7 +753,9 @@ async fn trails(
 ) -> Result<Option<usize>, Response> {
     match cache {
         None => depth(store, community, repo, row).await.map(Some),
-        Some((_, _, cached)) if cached.is_seed() => depth(store, community, repo, row).await.map(Some),
+        Some((_, _, cached)) if cached.is_seed() => {
+            depth(store, community, repo, row).await.map(Some)
+        }
         Some((_, digest, _)) => descends(store, community, repo, row, digest).await,
     }
 }
@@ -867,7 +870,9 @@ async fn read_manifest(
         // repository's own prefix.
         let scope = RepoScope::new(community, &repo.owner, &repo.name)
             .ok_or(HydrateError::InvalidPointer)?;
-        let (_, bytes) = store.get_manifest(&scope, digest, MAX_MANIFEST_BYTES).await?;
+        let (_, bytes) = store
+            .get_manifest(&scope, digest, MAX_MANIFEST_BYTES)
+            .await?;
         let manifest = Manifest::from_bytes(&bytes)?;
         manifest.validate()?;
         Ok::<_, HydrateError>(manifest)

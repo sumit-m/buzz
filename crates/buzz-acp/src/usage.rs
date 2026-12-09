@@ -275,7 +275,7 @@ pub(crate) enum StandardAdapterKind {
     OpenCode,
     Grok,
     // LOCAL DIVERGENCE (sumit-m/buzz): our media agents (imagine-agent,
-    // mage-agent) report only a cost, as a cumulative `usage_update`; mage's
+    // mage-agent, gpt-image-agent) report only a cost, as a cumulative `usage_update`; mage's
     // is $0, which still makes a turn record.
     Media,
 }

@@ -307,7 +307,8 @@ impl RepoScope {
     /// `transport::validate_repo_id` — i.e. when the caller cannot be trusted
     /// to have produced a key that stays inside the intended namespace.
     pub fn new(community: CommunityId, owner: &str, repo: &str) -> Option<Self> {
-        let repo = repo.strip_suffix(".git").unwrap_or(repo);
+        // Like upstream's `pointer_key`, no `.git` stripping: the relay refuses
+        // such names at announce, and both must name the same pointer.
         if !is_owner_pubkey(owner) || !is_repo_component(repo) {
             return None;
         }
@@ -751,10 +752,10 @@ mod tests {
         let c = CommunityId::from_uuid(uuid::Uuid::from_u128(1));
         let owner = "a".repeat(64);
         assert_eq!(
-            RepoScope::new(c, &owner, "myrepo.git")
+            RepoScope::new(c, &owner, "myrepo")
                 .expect("scope")
                 .pointer_key(),
-            pointer_key(c, &owner, "myrepo.git")
+            pointer_key(c, &owner, "myrepo")
         );
     }
 

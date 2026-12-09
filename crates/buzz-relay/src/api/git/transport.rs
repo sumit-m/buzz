@@ -2523,7 +2523,8 @@ async fn finalize_push_inner(
     // inert until the land commits them, so a lost lease here only means
     // nothing landed.
     // LOCAL DIVERGENCE (sumit-m/buzz): objects live under the repo's own prefix.
-    let Some(scope) = super::manifest::RepoScope::new(ctx.tenant.community(), &ctx.owner, &ctx.repo_id)
+    let Some(scope) =
+        super::manifest::RepoScope::new(ctx.tenant.community(), &ctx.owner, &ctx.repo_id)
     else {
         return (StatusCode::BAD_REQUEST, "invalid repository identity").into_response();
     };
@@ -6670,8 +6671,9 @@ mod off_mode_precedence_tests {
             );
             assert_eq!(
                 body.as_ref(),
-                b"expected Authorization: Nostr <base64>",
-                "wrong-scheme 401 body must be 'expected Authorization: Nostr <base64>'"
+                // LOCAL DIVERGENCE (sumit-m/buzz): Basic carries the token too.
+                b"expected Authorization: Nostr <base64> or Basic <base64 user:token>",
+                "wrong-scheme 401 body names both accepted schemes"
             );
             assert!(
                 headers.get("content-type").is_none(),

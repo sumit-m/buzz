@@ -804,6 +804,7 @@ async fn a_workflow_send_message_is_refused_in_a_group() {
             true,
             &owner_hex,
             None,
+            None,
         )
     };
 

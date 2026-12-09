@@ -4548,7 +4548,7 @@ async fn seed_manifest_pointer(
     owner_hex: &str,
     repo_id: &str,
 ) -> anyhow::Result<()> {
-    use crate::api::git::manifest::{pointer_key, Manifest, RepoScope, MANIFEST_VERSION};
+    use crate::api::git::manifest::{Manifest, RepoScope};
     use crate::api::git::store::{CasOutcome, Precond};
 
     let scope = RepoScope::new(tenant.community(), owner_hex, repo_id).ok_or_else(|| {

@@ -1542,6 +1542,16 @@ mod external_infra {
     }
 
     impl Fixture {
+        /// LOCAL DIVERGENCE (sumit-m/buzz): the fixture repo's object namespace.
+        fn scope(&self) -> super::super::super::manifest::RepoScope {
+            super::super::super::manifest::RepoScope::new(
+                self.tenant.community(),
+                &self.owner.public_key().to_hex(),
+                &self.repo,
+            )
+            .expect("fixture repo scope")
+        }
+
         async fn new() -> Self {
             let database_url = std::env::var("BUZZ_TEST_DATABASE_URL")
                 .expect("explicit isolated BUZZ_TEST_DATABASE_URL");
@@ -1858,6 +1868,7 @@ mod external_infra {
                 .unwrap();
             let prepared = super::super::super::cas_publish::prepare_publish(
                 &self.state.git_store,
+                &self.scope(),
                 push.path(),
                 parent,
                 &workspace,
@@ -5488,7 +5499,7 @@ mod external_infra {
         let key = f
             .state
             .git_store
-            .put_manifest(&foreign.canonical_bytes().unwrap())
+            .put_manifest(&f.scope(), &foreign.canonical_bytes().unwrap())
             .await
             .unwrap();
         let (etag, _) = f
@@ -5502,7 +5513,7 @@ mod external_infra {
             .git_store
             .put_pointer(
                 &pointer,
-                key.strip_prefix("manifests/").unwrap().as_bytes(),
+                super::super::super::manifest::digest_of_manifest_key(&key).unwrap().as_bytes(),
                 Precond::IfMatch(etag),
             )
             .await
@@ -6649,7 +6660,7 @@ mod external_infra {
         )
         .await
         .unwrap();
-        let digest = published.manifest_key.strip_prefix("manifests/").unwrap();
+        let digest = super::super::super::manifest::digest_of_manifest_key(&published.manifest_key).unwrap();
         (published.manifest, digest.to_owned())
     }
 
@@ -6748,7 +6759,7 @@ mod external_infra {
             let key = f
                 .state
                 .git_store
-                .put_manifest(&fork.canonical_bytes().unwrap())
+                .put_manifest(&f.scope(), &fork.canonical_bytes().unwrap())
                 .await
                 .unwrap();
             let pointer = super::super::super::manifest::pointer_key(
@@ -6767,7 +6778,7 @@ mod external_infra {
                 .git_store
                 .put_pointer(
                     &pointer,
-                    key.strip_prefix("manifests/").unwrap().as_bytes(),
+                    super::super::super::manifest::digest_of_manifest_key(&key).unwrap().as_bytes(),
                     super::super::super::store::Precond::IfMatch(etag),
                 )
                 .await
@@ -7035,7 +7046,7 @@ mod external_infra {
         let (_, d1) = legacy_publish(&f, "legacy-one").await;
         let (_, d2) = legacy_publish(&f, "legacy-two").await;
         // The chain m0 <- d1 <- d2 can't be walked without d1's manifest.
-        let key = format!("manifests/{d1}");
+        let key = format!("{}/{d1}", f.scope().manifests_prefix());
         let bytes = f.state.git_store.get(&key).await.unwrap();
         let bucket = s3::Bucket::new(
             &std::env::var("BUZZ_TEST_S3_BUCKET").unwrap_or_else(|_| "buzz-git".into()),
@@ -7065,7 +7076,7 @@ mod external_infra {
             "a failed check refuses the enable and names the repository: {reason}"
         );
         assert_eq!(row(&f).await.as_deref(), Some(m0.as_str()));
-        f.state.git_store.put_manifest(&bytes).await.unwrap();
+        f.state.git_store.put_manifest(&f.scope(), &bytes).await.unwrap();
         let (_, retried) = try_govern(&f, &f.owner, "floor", EMPTY_FLOOR).await;
         retried.unwrap();
         let write = committed_for_write(&f.state, &f.tenant, &repo)
@@ -7653,10 +7664,10 @@ mod external_infra {
             let stored = f
                 .state
                 .git_store
-                .put_manifest(&empty.canonical_bytes().unwrap())
+                .put_manifest(&f.scope(), &empty.canonical_bytes().unwrap())
                 .await
                 .unwrap();
-            let digest = stored.strip_prefix("manifests/").unwrap();
+            let digest = super::super::super::manifest::digest_of_manifest_key(&stored).unwrap();
             let (etag, _) = f.state.git_store.get_pointer(&key).await.unwrap().unwrap();
             let won = f
                 .state
@@ -7804,10 +7815,10 @@ mod external_infra {
         let stored = f
             .state
             .git_store
-            .put_manifest(&Manifest::seed().canonical_bytes().unwrap())
+            .put_manifest(&f.scope(), &Manifest::seed().canonical_bytes().unwrap())
             .await
             .unwrap();
-        let seed = stored.strip_prefix("manifests/").unwrap();
+        let seed = super::super::super::manifest::digest_of_manifest_key(&stored).unwrap();
         let (etag, _) = f.state.git_store.get_pointer(&key).await.unwrap().unwrap();
         let seeded = f
             .state

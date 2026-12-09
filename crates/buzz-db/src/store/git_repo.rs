@@ -226,6 +226,36 @@ pub async fn release_repo_name(
     Ok(result.rows_affected())
 }
 
+/// LOCAL DIVERGENCE (sumit-m/buzz): free the name of a repository that is
+/// being deleted for good, landed state and all ([`release_repo_name`] only
+/// rolls back an announce that never landed). Waits for any land holding the
+/// row, so a land and the delete never interleave. Scoped to `owner_pubkey`,
+/// so it never frees a name a different owner holds. Returns the rows removed.
+pub async fn purge_repo_name(
+    pool: &PgPool,
+    community: CommunityId,
+    repo_id: &str,
+    owner_pubkey: &str,
+) -> Result<u64> {
+    let mut tx = crate::begin_community_write_transaction(
+        pool,
+        community,
+        crate::observability::WriterOperation::Authorization,
+    )
+    .await?;
+    let result = sqlx::query(
+        "DELETE FROM git_repo_names \
+         WHERE community_id = $1 AND repo_id = $2 AND owner_pubkey = $3",
+    )
+    .bind(community.as_uuid())
+    .bind(repo_id)
+    .bind(owner_pubkey)
+    .execute(tx.conn())
+    .await?;
+    tx.commit().await?;
+    Ok(result.rows_affected())
+}
+
 /// A stored kind:30617.
 #[derive(Debug)]
 pub struct Announced {
@@ -406,6 +436,19 @@ impl Db {
     ) -> Result<u64> {
         let community = scope.home_key()?;
         release_repo_name(&self.pool, community, repo_id, owner_pubkey).await
+    }
+
+    /// LOCAL DIVERGENCE (sumit-m/buzz): see [`purge_repo_name`].
+    ///
+    /// Scope: [`Scope::Home`].
+    pub async fn purge_repo_name(
+        &self,
+        scope: Scope,
+        repo_id: &str,
+        owner_pubkey: &str,
+    ) -> Result<u64> {
+        let community = scope.home_key()?;
+        purge_repo_name(&self.pool, community, repo_id, owner_pubkey).await
     }
 }
 

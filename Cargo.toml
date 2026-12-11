@@ -14,6 +14,7 @@ members = [
     "crates/buzz-auth",
     "crates/buzz-search",
     "crates/buzz-audit",
+    "crates/buzz-acp",
     "crates/buzz-test-client",
     "crates/buzz-ws-client",
     "crates/buzz-admin",
@@ -74,6 +75,7 @@ postcard    = { version = "1", default-features = false, features = ["use-std"] 
 iroh = { version = "1.0.0-rc.0", default-features = false, features = ["tls-ring"] }
 serde_json  = { version = "1", features = ["raw_value"] }
 serde_yaml  = "0.9"
+evalexpr    = "11"
 cron        = "0.16"
 # Observability
 tracing                     = "0.1"

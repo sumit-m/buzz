@@ -1349,6 +1349,44 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d20789868f4b01b2f2caec9f5c4e0213b41e3e5702a50157d699ae31ced2fcb"
 
 [[package]]
+name = "buzz-acp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "buzz-core",
+ "buzz-persona",
+ "buzz-sdk",
+ "chrono",
+ "clap",
+ "evalexpr",
+ "futures-util",
+ "git-credential-nostr",
+ "git-sign-nostr",
+ "hex",
+ "httparse",
+ "nix 0.31.3",
+ "nostr 0.44.7",
+ "reqwest 0.13.4",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-tungstenite 0.29.0",
+ "tokio-util",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "buzz-admin"
 version = "0.1.0"
 dependencies = [

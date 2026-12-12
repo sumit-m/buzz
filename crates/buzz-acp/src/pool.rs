@@ -2001,10 +2001,10 @@ async fn create_session_and_apply_model(
     // advertises the requested mode in session/new. Agents that don't support
     // the mode (e.g., goose crashes on unrecognized set_config_option values)
     // are safely skipped — the harness auto-approves via handle_permission_request.
-    if !ctx.permission_mode.is_default()
-        && agent_supports_mode(&resp.raw, ctx.permission_mode.as_wire_str())
-    {
-        apply_permission_mode(&mut agent.acp, &resp.session_id, &ctx.permission_mode).await?;
+    if !ctx.permission_mode.is_default() {
+        if let Some(wire) = advertised_mode(&resp.raw, &ctx.permission_mode) {
+            apply_permission_mode(&mut agent.acp, &resp.session_id, wire).await?;
+        }
     }
 
     Ok(resp.session_id)
@@ -2350,17 +2350,33 @@ fn patch_config_option_current_value(
 /// Check if the agent's `session/new` response advertises a given mode ID
 /// in `result.modes.availableModes[].id`. Returns `false` if the modes
 /// field is absent or the mode isn't listed.
+/// The spelling of `mode` the agent advertises (as configured first, then
+/// folded), or none: codex-acp's ids are kebab-case, Claude's camelCase.
+fn advertised_mode<'a>(
+    session_new_result: &serde_json::Value,
+    mode: &'a PermissionMode,
+) -> Option<&'a str> {
+    mode.spellings()
+        .find(|wire| agent_supports_mode(session_new_result, wire))
+}
+
+/// Whether the agent offers `mode_wire`, in `modes.availableModes` (by id) or
+/// as a value of its `mode` config option, the only place codex-acp lists its
+/// modes; it is set through that option either way.
 fn agent_supports_mode(session_new_result: &serde_json::Value, mode_wire: &str) -> bool {
-    session_new_result
+    let listed = session_new_result
         .get("modes")
         .and_then(|m| m.get("availableModes"))
         .and_then(|a| a.as_array())
-        .map(|modes| {
+        .is_some_and(|modes| {
             modes
                 .iter()
                 .any(|m| m.get("id").and_then(|v| v.as_str()) == Some(mode_wire))
-        })
-        .unwrap_or(false)
+        });
+    listed
+        || crate::acp::extract_permission_modes(session_new_result)
+            .iter()
+            .any(|o| o.get("value").and_then(|v| v.as_str()) == Some(mode_wire))
 }
 
 /// per-tool auto-approval in `handle_permission_request`.
@@ -2370,9 +2386,8 @@ fn agent_supports_mode(session_new_result: &serde_json::Value, mode_wire: &str) 
 async fn apply_permission_mode(
     acp: &mut AcpClient,
     session_id: &str,
-    mode: &PermissionMode,
+    wire: &str,
 ) -> Result<(), AcpError> {
-    let wire = mode.as_wire_str();
     let result = tokio::time::timeout(PERMISSION_MODE_TIMEOUT, async {
         acp.session_set_config_option(session_id, "mode", wire)
             .await
@@ -6557,6 +6572,29 @@ revision A"
             "modes": { "availableModes": [{ "id": "default" }] }
         });
         assert!(!agent_supports_mode(&session_new, "auto"));
+    }
+
+    #[test]
+    fn a_kebab_case_mode_is_set_as_the_agent_names_it() {
+        // codex-acp's full access mode; folding it alone found no match, so
+        // every Codex agent stayed in its default (Auto review).
+        // As codex-acp sends them: only a `mode` config option.
+        let codex = json!({
+            "configOptions": [{
+                "id": "mode",
+                "options": [{ "value": "agent" }, { "value": "agent-full-access" }]
+            }]
+        });
+        let claude = json!({
+            "modes": { "availableModes": [{ "id": "default" }, { "id": "dontAsk" }] }
+        });
+        let full = PermissionMode::new("agent-full-access");
+        assert_eq!(advertised_mode(&codex, &full), Some("agent-full-access"));
+        assert_eq!(
+            advertised_mode(&claude, &PermissionMode::new("dont-ask")),
+            Some("dontAsk")
+        );
+        assert_eq!(advertised_mode(&claude, &full), None);
     }
 
     #[test]

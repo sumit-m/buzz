@@ -152,26 +152,43 @@ impl std::fmt::Display for RespondTo {
 /// never heard of. `apply_permission_mode` already treats an unsupported mode
 /// and a failed `set_config_option` as non-fatal, so a wrong value degrades to
 /// the adapter's own default rather than failing the session.
+///
+/// The spelling as configured is kept too: codex-acp names its modes in
+/// kebab-case (`agent-full-access`), so folding alone would never match one.
+/// [`PermissionMode::spellings`] offers it first.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PermissionMode(String);
+pub struct PermissionMode {
+    given: String,
+    wire: String,
+}
 
 impl PermissionMode {
     /// Build a mode from any spelling. Kebab-case is folded to camelCase; every
     /// other value is kept verbatim.
     pub fn new(mode: impl AsRef<str>) -> Self {
-        Self(normalize_permission_mode(mode.as_ref()))
+        Self {
+            given: mode.as_ref().trim().to_string(),
+            wire: normalize_permission_mode(mode.as_ref()),
+        }
     }
 
-    /// Return the wire-format string sent to the agent via
-    /// `session/set_config_option`.
+    /// The folded (camelCase) spelling, for logs and for adapters that name
+    /// their modes that way.
     pub fn as_wire_str(&self) -> &str {
-        &self.0
+        &self.wire
+    }
+
+    /// The spellings to look for among an adapter's modes: as configured,
+    /// then folded when that differs.
+    pub fn spellings(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.given.as_str())
+            .chain((self.wire != self.given).then_some(self.wire.as_str()))
     }
 
     /// Returns `true` when the mode is the agent's built-in default and
     /// therefore doesn't need to be explicitly set.
     pub fn is_default(&self) -> bool {
-        self.0 == "default"
+        self.wire == "default"
     }
 }
 
@@ -2628,6 +2645,18 @@ channels = "ALL"
                 "kebab-case {input:?} should fold to {wire:?}"
             );
         }
+    }
+
+    #[test]
+    fn permission_mode_offers_the_configured_spelling_first() {
+        // codex-acp's modes are kebab-case ids; Claude's are camelCase.
+        let codex = PermissionMode::new("agent-full-access");
+        assert_eq!(
+            codex.spellings().collect::<Vec<_>>(),
+            ["agent-full-access", "agentFullAccess"]
+        );
+        let claude = PermissionMode::new("dontAsk");
+        assert_eq!(claude.spellings().collect::<Vec<_>>(), ["dontAsk"]);
     }
 
     #[test]

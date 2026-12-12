@@ -2025,7 +2025,6 @@ pub async fn purge_deleted_event(
         "DELETE FROM reactions WHERE community_id = $1 \
          AND (event_id = ANY($2) OR reaction_event_id = ANY($2))",
         "DELETE FROM thread_metadata WHERE community_id = $1 AND event_id = ANY($2)",
-        "DELETE FROM delivery_log WHERE community_id = $1 AND event_id = ANY($2)",
         "DELETE FROM push_wake_outbox WHERE community_id = $1 AND event_id = ANY($2)",
         "DELETE FROM push_match_queue WHERE community_id = $1 AND event_id = ANY($2)",
         "DELETE FROM moderation_reports WHERE community_id = $1 AND target_event_id = ANY($2)",
@@ -2090,8 +2089,6 @@ pub async fn hard_delete_channel_events(
          (SELECT id FROM events WHERE community_id = $1 AND channel_id = $2) \
          OR reaction_event_id IN \
          (SELECT id FROM events WHERE community_id = $1 AND channel_id = $2))",
-        "DELETE FROM delivery_log WHERE community_id = $1 AND event_id IN \
-         (SELECT id FROM events WHERE community_id = $1 AND channel_id = $2)",
         "DELETE FROM push_wake_outbox WHERE community_id = $1 AND event_id IN \
          (SELECT id FROM events WHERE community_id = $1 AND channel_id = $2)",
         "DELETE FROM push_match_queue WHERE community_id = $1 AND event_id IN \
@@ -2140,7 +2137,6 @@ pub async fn hard_delete_channel_events(
 
     for statement in [
         "DELETE FROM event_mentions WHERE community_id = $1 AND event_id = ANY($2)",
-        "DELETE FROM delivery_log WHERE community_id = $1 AND event_id = ANY($2)",
         "DELETE FROM push_wake_outbox WHERE community_id = $1 AND event_id = ANY($2)",
         "DELETE FROM push_match_queue WHERE community_id = $1 AND event_id = ANY($2)",
     ] {
@@ -2207,7 +2203,6 @@ pub async fn clear_channel_events(
         "DELETE FROM event_mentions WHERE community_id = $1 AND event_id = ANY($2)",
         "DELETE FROM reactions WHERE community_id = $1          AND (event_id = ANY($2) OR reaction_event_id = ANY($2))",
         "DELETE FROM thread_metadata WHERE community_id = $1 AND event_id = ANY($2)",
-        "DELETE FROM delivery_log WHERE community_id = $1 AND event_id = ANY($2)",
         "DELETE FROM push_wake_outbox WHERE community_id = $1 AND event_id = ANY($2)",
         "DELETE FROM push_match_queue WHERE community_id = $1 AND event_id = ANY($2)",
         "DELETE FROM moderation_reports WHERE community_id = $1 AND target_event_id = ANY($2)",

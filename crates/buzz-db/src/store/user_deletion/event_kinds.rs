@@ -100,7 +100,8 @@ const fn parse<const N: usize>(list: &str) -> [i32; N] {
 
 /// Shared records that deliberately survive a member's deletion: repository
 /// announcements and state (30617/30618) and canvas revisions (40100).
-pub const RETAINED: &[i32] = &[30617, 30618, 40100];
+/// LOCAL DIVERGENCE: and channel facts (40101), a channel's shared list.
+pub const RETAINED: &[i32] = &[30617, 30618, 40100, 40101];
 
 /// Kinds users can publish and the relay stores, but no stage deletes yet.
 /// They survive deletion and do not block it. Moving one into a stage is a
@@ -110,6 +111,8 @@ pub const NOT_DELETED: &[i32] = &[
     9060, 9061, 9062, 1617, 1618, 1619, 1621, 1630, 1631, 1632, 1633,
     // Channel and community administration and moderation commands.
     9000, 9001, 9002, 9005, 9008, 9050, 9030, 9031, 9032, 9033, 9040, 9041, 9042, 9043, 9044,
+    // LOCAL DIVERGENCE: clear channel.
+    9010,
     // Huddle lifecycle and guidelines.
     48100, 48101, 48102, 48103, 48106,
     // Artifacts, and NIP-59 gift wraps (signed by a one-time key, not the user).

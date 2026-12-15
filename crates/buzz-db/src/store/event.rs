@@ -1899,16 +1899,18 @@ pub async fn purge_deleted_event(
         super::media_gc::media_hashes_of_events(&mut tx, community_id, &[event_id.to_vec()])
             .await?;
 
-    let result = sqlx::query("DELETE FROM events WHERE community_id = $1 AND id = $2")
-        .bind(community_id.as_uuid())
-        .bind(event_id)
-        .execute(&mut *tx)
-        .await?;
+    let target: Option<Option<uuid::Uuid>> = sqlx::query_scalar(
+        "DELETE FROM events WHERE community_id = $1 AND id = $2 RETURNING channel_id",
+    )
+    .bind(community_id.as_uuid())
+    .bind(event_id)
+    .fetch_optional(&mut *tx)
+    .await?;
 
-    if result.rows_affected() == 0 {
+    let Some(channel) = target else {
         tx.commit().await?;
         return Ok(PurgedEvents::default());
-    }
+    };
 
     // Walk the reply tree. `thread_metadata` still holds the target's row — only
     // the `events` row is gone — so the walk seeds from the target itself.
@@ -1992,7 +1994,10 @@ pub async fn purge_deleted_event(
         "DELETE FROM thread_metadata WHERE community_id = $1 AND event_id = ANY($2)",
         "DELETE FROM push_wake_outbox WHERE community_id = $1 AND event_id = ANY($2)",
         "DELETE FROM push_match_queue WHERE community_id = $1 AND event_id = ANY($2)",
-    ] {
+    ]
+    .into_iter()
+    .chain(DESTROYED_EVENT_DEPENDENTS)
+    {
         // scope-lint: manual: every statement in the list filters community_id = $1
         sqlx::query(statement)
             .bind(community_id.as_uuid())
@@ -2002,8 +2007,30 @@ pub async fn purge_deleted_event(
     }
 
     tx.commit().await?;
-    Ok(PurgedEvents { ids: doomed, media })
+    Ok(PurgedEvents {
+        ids: doomed,
+        media,
+        channel,
+        pin_lists: Vec::new(),
+    })
 }
+
+/// LOCAL DIVERGENCE: rows that name destroyed events (`$2`) without being
+/// keyed by them, which every purge clears. The activity heads' cached text
+/// goes (a read that meets a missing head rebuilds it from what is left),
+/// thread-level read frontiers of destroyed threads go (channel-level ones
+/// have an empty `root_id`), and a finished watch run forgets the message
+/// that fired it. Moderation rows and scheduled sends stay.
+const DESTROYED_EVENT_DEPENDENTS: [&str; 4] = [
+    "DELETE FROM thread_heads WHERE community_id = $1 \
+     AND (root_id = ANY($2) OR activity_id = ANY($2))",
+    "DELETE FROM channel_heads WHERE community_id = $1 \
+     AND (head_id = ANY($2) OR head_edit_id = ANY($2))",
+    "DELETE FROM personal_read_frontiers WHERE community_id = $1 AND root_id = ANY($2)",
+    "UPDATE workflow_runs SET trigger_context = NULL WHERE community_id = $1 \
+     AND trigger_event_id = ANY($2) AND trigger_context IS NOT NULL \
+     AND status IN ('completed', 'failed', 'cancelled')",
+];
 
 /// LOCAL DIVERGENCE: what a purge destroyed — every event id, and the media
 /// hashes their `imeta` tags named, for the relay to reclaim once unused.
@@ -2014,6 +2041,11 @@ pub struct PurgedEvents {
     /// Lowercase media hashes the destroyed events attached, each with the
     /// newest of those events' times (Unix s).
     pub media: Vec<(String, i64)>,
+    /// The channel the destroyed events were in, whose pin list may name them.
+    pub channel: Option<uuid::Uuid>,
+    /// Pin lists rewritten without the destroyed events, for the relay to fan
+    /// out. A purge fills it; a clear takes the channel's pin list itself.
+    pub pin_lists: Vec<StoredEvent>,
 }
 
 /// Physically delete every event in a channel, the channel row, and all
@@ -2027,105 +2059,119 @@ pub struct PurgedEvents {
 ///
 /// Migrations 0102–0104 dropped the foreign keys into `channels`, cascades
 /// included, so every dependent row is deleted here explicitly:
-/// `thread_metadata`, and the two that used to cascade, `channel_members` and
-/// `personal_read_frontiers`. Moderation reports and actions stay: they hold
-/// no message text, and an open report must outlive the message it names.
-/// `workflows.channel_id` is nulled rather than deleted — a workflow outlives
-/// the channel it happened to post into.
+/// `thread_metadata`, the two that used to cascade, `channel_members` and
+/// `personal_read_frontiers`, the activity heads, and the channel's
+/// artifacts. Moderation reports and actions stay: they hold no message
+/// text, and an open report must outlive the message it names. The
+/// channel's workflows go with their runs, approvals and scheduled fires, as
+/// a workflow deletion takes them; left behind they would fire into nothing.
+///
+/// The events go first and their dependents after, by the ids the delete
+/// returned: a reaction writer locks its message before its `reactions`
+/// row, so the other order could deadlock with one.
 ///
 /// Most rows are reached through `events.channel_id`. Member-added
 /// notifications are the exception: they are stored globally with no
 /// `channel_id` and name their channel only in an `h` tag, so they are swept
 /// separately by kind — together with their own dependent rows, which the
-/// `channel_id`-keyed purges above cannot see either.
+/// `channel_id`-keyed purges cannot see either.
 pub async fn hard_delete_channel_events(
     pool: &PgPool,
     community_id: CommunityId,
     channel_id: uuid::Uuid,
 ) -> Result<u64> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::begin_community_event_write_transaction(
+        pool,
+        crate::WriteScope::Community(community_id),
+        crate::observability::WriterOperation::EventWrite,
+    )
+    .await?;
 
-    // Keyed by event id via subquery: these tables have no channel_id of their
-    // own, so they can only be reached through the events being destroyed.
-    for statement in [
-        "DELETE FROM event_mentions WHERE community_id = $1 AND event_id IN \
-         (SELECT id FROM events WHERE community_id = $1 AND channel_id = $2)",
-        "DELETE FROM reactions WHERE community_id = $1 AND (event_id IN \
-         (SELECT id FROM events WHERE community_id = $1 AND channel_id = $2) \
-         OR reaction_event_id IN \
-         (SELECT id FROM events WHERE community_id = $1 AND channel_id = $2))",
-        "DELETE FROM push_wake_outbox WHERE community_id = $1 AND event_id IN \
-         (SELECT id FROM events WHERE community_id = $1 AND channel_id = $2)",
-        "DELETE FROM push_match_queue WHERE community_id = $1 AND event_id IN \
-         (SELECT id FROM events WHERE community_id = $1 AND channel_id = $2)",
-        "DELETE FROM thread_metadata WHERE community_id = $1 AND channel_id = $2",
-        "DELETE FROM channel_members WHERE community_id = $1 AND channel_id = $2",
-        "DELETE FROM personal_read_frontiers WHERE community_id = $1 AND channel_id = $2",
-        "UPDATE workflows SET channel_id = NULL \
-         WHERE community_id = $1 AND channel_id = $2",
-    ] {
-        // scope-lint: manual: every statement in the list filters community_id = $1
-        sqlx::query(statement)
-            .bind(community_id.as_uuid())
-            .bind(channel_id)
-            .execute(&mut *tx)
-            .await?;
-    }
-
-    let events = sqlx::query("DELETE FROM events WHERE community_id = $1 AND channel_id = $2")
-        .bind(community_id.as_uuid())
-        .bind(channel_id)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
+    let mut doomed: Vec<Vec<u8>> = sqlx::query_scalar(
+        "DELETE FROM events WHERE community_id = $1 AND channel_id = $2 RETURNING id",
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .fetch_all(tx.conn())
+    .await?;
+    let events = doomed.len() as u64;
 
     // "You were added to #channel" notifications are stored globally
     // (`channel_id = None`) and reach the channel only through their `h` tag, so
     // the delete above misses them and they outlive the channel they name.
     // Scoped to this one kind deliberately: other globally-stored kinds may
     // legitimately outlive a channel, and an h-tag sweep would take them too.
-    // Collected before deleting: the purges above are keyed on `channel_id`,
-    // which is NULL on these rows, so their dependent rows have to be reached
-    // by id. A notification carries a `p` tag for its target, so skipping this
-    // strands one `event_mentions` row per notification.
-    let notification_ids: Vec<Vec<u8>> = sqlx::query_scalar(
-        "SELECT id FROM events WHERE community_id = $1 AND kind = $2 \
-         AND tags @> jsonb_build_array(jsonb_build_array('h', $3::text))",
+    // A notification carries a `p` tag for its target, so its dependents are
+    // swept with the channel's below.
+    let notifications: Vec<Vec<u8>> = sqlx::query_scalar(
+        "DELETE FROM events WHERE community_id = $1 AND kind = $2 \
+         AND tags @> jsonb_build_array(jsonb_build_array('h', $3::text)) RETURNING id",
     )
     .bind(community_id.as_uuid())
     .bind(KIND_MEMBER_ADDED_NOTIFICATION as i32)
     .bind(channel_id.to_string())
-    .fetch_all(&mut *tx)
+    .fetch_all(tx.conn())
     .await?;
+    let destroyed = events + notifications.len() as u64;
+    doomed.extend(notifications);
 
     for statement in [
         "DELETE FROM event_mentions WHERE community_id = $1 AND event_id = ANY($2)",
+        "DELETE FROM reactions WHERE community_id = $1 \
+         AND (event_id = ANY($2) OR reaction_event_id = ANY($2))",
         "DELETE FROM push_wake_outbox WHERE community_id = $1 AND event_id = ANY($2)",
         "DELETE FROM push_match_queue WHERE community_id = $1 AND event_id = ANY($2)",
+        "DELETE FROM artifact_revisions WHERE community_id = $1 AND event_id = ANY($2)",
+    ]
+    .into_iter()
+    .chain(DESTROYED_EVENT_DEPENDENTS)
+    {
+        // scope-lint: manual: every statement in the list filters community_id = $1
+        sqlx::query(statement)
+            .bind(community_id.as_uuid())
+            .bind(&doomed)
+            .execute(tx.conn())
+            .await?;
+    }
+
+    for statement in [
+        "DELETE FROM thread_metadata WHERE community_id = $1 AND channel_id = $2",
+        "DELETE FROM channel_members WHERE community_id = $1 AND channel_id = $2",
+        "DELETE FROM personal_read_frontiers WHERE community_id = $1 AND channel_id = $2",
+        "DELETE FROM thread_heads WHERE community_id = $1 AND channel_id = $2",
+        "DELETE FROM channel_heads WHERE community_id = $1 AND channel_id = $2",
+        "DELETE FROM artifact_revisions WHERE community_id = $1 AND artifact_id IN \
+         (SELECT artifact_id FROM artifact_heads WHERE community_id = $1 AND channel_id = $2)",
+        "DELETE FROM artifact_heads WHERE community_id = $1 AND channel_id = $2",
     ] {
         // scope-lint: manual: every statement in the list filters community_id = $1
         sqlx::query(statement)
             .bind(community_id.as_uuid())
-            .bind(&notification_ids)
-            .execute(&mut *tx)
+            .bind(channel_id)
+            .execute(tx.conn())
             .await?;
     }
 
-    let notifications = sqlx::query("DELETE FROM events WHERE community_id = $1 AND id = ANY($2)")
-        .bind(community_id.as_uuid())
-        .bind(&notification_ids)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
+    let workflows: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT id FROM workflows WHERE community_id = $1 AND channel_id = $2 \
+         ORDER BY id FOR UPDATE",
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .fetch_all(tx.conn())
+    .await?;
+    for workflow in workflows {
+        crate::workflow::delete_workflow_with_children(&mut tx, workflow).await?;
+    }
 
     sqlx::query("DELETE FROM channels WHERE community_id = $1 AND id = $2")
         .bind(community_id.as_uuid())
         .bind(channel_id)
-        .execute(&mut *tx)
+        .execute(tx.conn())
         .await?;
 
     tx.commit().await?;
-    Ok(events + notifications)
+    Ok(destroyed)
 }
 
 /// LOCAL DIVERGENCE: physically delete every event of `kinds` in a channel,
@@ -2144,7 +2190,7 @@ pub async fn clear_channel_events(
     let mut tx = pool.begin().await?;
 
     let mut doomed: Vec<Vec<u8>> = sqlx::query_scalar(
-        "SELECT id FROM events           WHERE community_id = $1 AND channel_id = $2 AND kind = ANY($3)",
+        "SELECT id FROM events WHERE community_id = $1 AND channel_id = $2 AND kind = ANY($3)",
     )
     .bind(community_id.as_uuid())
     .bind(channel_id)
@@ -2153,7 +2199,9 @@ pub async fn clear_channel_events(
     .await?;
 
     let reaction_events: Vec<Vec<u8>> = sqlx::query_scalar(
-        "SELECT reaction_event_id FROM reactions           WHERE community_id = $1 AND event_id = ANY($2)             AND reaction_event_id IS NOT NULL AND NOT (reaction_event_id = ANY($2))",
+        "SELECT reaction_event_id FROM reactions \
+          WHERE community_id = $1 AND event_id = ANY($2) \
+            AND reaction_event_id IS NOT NULL AND NOT (reaction_event_id = ANY($2))",
     )
     .bind(community_id.as_uuid())
     .bind(&doomed)
@@ -2162,14 +2210,20 @@ pub async fn clear_channel_events(
     doomed.extend(reaction_events);
     let media = super::media_gc::media_hashes_of_events(&mut tx, community_id, &doomed).await?;
 
+    // Events first: a reaction writer locks its message before its
+    // `reactions` row, so deleting dependents first could deadlock with one.
     for statement in [
+        "DELETE FROM events WHERE community_id = $1 AND id = ANY($2)",
         "DELETE FROM event_mentions WHERE community_id = $1 AND event_id = ANY($2)",
-        "DELETE FROM reactions WHERE community_id = $1          AND (event_id = ANY($2) OR reaction_event_id = ANY($2))",
+        "DELETE FROM reactions WHERE community_id = $1 \
+         AND (event_id = ANY($2) OR reaction_event_id = ANY($2))",
         "DELETE FROM thread_metadata WHERE community_id = $1 AND event_id = ANY($2)",
         "DELETE FROM push_wake_outbox WHERE community_id = $1 AND event_id = ANY($2)",
         "DELETE FROM push_match_queue WHERE community_id = $1 AND event_id = ANY($2)",
-        "DELETE FROM events WHERE community_id = $1 AND id = ANY($2)",
-    ] {
+    ]
+    .into_iter()
+    .chain(DESTROYED_EVENT_DEPENDENTS)
+    {
         // scope-lint: manual: every statement in the list filters community_id = $1
         sqlx::query(statement)
             .bind(community_id.as_uuid())
@@ -2179,7 +2233,12 @@ pub async fn clear_channel_events(
     }
 
     tx.commit().await?;
-    Ok(PurgedEvents { ids: doomed, media })
+    Ok(PurgedEvents {
+        ids: doomed,
+        media,
+        channel: Some(channel_id),
+        pin_lists: Vec::new(),
+    })
 }
 
 /// Returns the `created_at` timestamp of the most recent non-deleted event in a channel.
@@ -3117,8 +3176,44 @@ impl Db {
         community_id: CommunityId,
         event_id: &[u8],
         root_event_id: Option<&[u8]>,
+        relay_signer: &nostr::Keys,
     ) -> Result<PurgedEvents> {
-        crate::event::purge_deleted_event(&self.pool, community_id, event_id, root_event_id).await
+        let mut purged =
+            crate::event::purge_deleted_event(&self.pool, community_id, event_id, root_event_id)
+                .await?;
+        purged.pin_lists = self
+            .unpin_purged(community_id, &purged, relay_signer)
+            .await?;
+        Ok(purged)
+    }
+
+    /// LOCAL DIVERGENCE: take destroyed messages off their channel's pin list,
+    /// after the purge committed (the list's re-read of live messages then
+    /// leaves them out). Returns the list if it held one of them.
+    async fn unpin_purged(
+        &self,
+        community_id: CommunityId,
+        purged: &PurgedEvents,
+        relay_signer: &nostr::Keys,
+    ) -> Result<Vec<StoredEvent>> {
+        let Some(channel) = purged.channel.filter(|_| !purged.ids.is_empty()) else {
+            return Ok(Vec::new());
+        };
+        let mut tx = crate::begin_community_event_write_transaction(
+            &self.pool,
+            crate::WriteScope::Channel(community_id, channel),
+            crate::observability::WriterOperation::EventWrite,
+        )
+        .await?;
+        tx.set_push_enqueue(self.push_enqueue.clone());
+        let messages: Vec<(Uuid, &[u8])> = purged
+            .ids
+            .iter()
+            .map(|id| (channel, id.as_slice()))
+            .collect();
+        let lists = crate::pins::unpin_deleted_messages(&mut tx, &messages, relay_signer).await?;
+        tx.commit().await?;
+        Ok(lists)
     }
 
     /// Physically delete a channel, its events, and all dependent rows.
@@ -3160,6 +3255,7 @@ impl Db {
         channel_id: Uuid,
         kinds: &[u32],
     ) -> Result<PurgedEvents> {
+        // No pin list to rewrite: the clear takes the list itself.
         crate::event::clear_channel_events(&self.pool, community_id, channel_id, kinds).await
     }
 

@@ -2053,10 +2053,18 @@ async fn create_session_and_apply_model(
     // Apply permission mode if not the agent's built-in default AND the agent
     // advertises the requested mode in session/new. Agents that don't support
     // the mode (e.g., goose crashes on unrecognized set_config_option values)
-    // are safely skipped — the harness auto-approves via handle_permission_request.
+    // keep their own default. Either way every permission request the agent
+    // sends is approved (handle_permission_request): nobody is there to ask.
+    // LOCAL DIVERGENCE: upstream skipped an unoffered mode without a word.
     if !ctx.permission_mode.is_default() {
-        if let Some(wire) = advertised_mode(&resp.raw, &ctx.permission_mode) {
-            apply_permission_mode(&mut agent.acp, &resp.session_id, wire).await?;
+        match advertised_mode(&resp.raw, &ctx.permission_mode) {
+            Some(wire) => apply_permission_mode(&mut agent.acp, &resp.session_id, wire).await?,
+            None => tracing::warn!(
+                target: "pool::permission",
+                "permission mode {:?} is not one this agent offers: it keeps its own \
+                 default, and every permission request it sends is approved",
+                ctx.permission_mode.as_wire_str()
+            ),
         }
     }
 
@@ -2396,13 +2404,6 @@ fn patch_config_option_current_value(
     }
 }
 
-/// Set the session permission mode via `session/set_config_option`.
-///
-/// Non-fatal for most errors: logs and proceeds. The agent falls back
-/// to its default permission mode (`"default"`), which still works via
-/// Check if the agent's `session/new` response advertises a given mode ID
-/// in `result.modes.availableModes[].id`. Returns `false` if the modes
-/// field is absent or the mode isn't listed.
 /// The spelling of `mode` the agent advertises (as configured first, then
 /// folded), or none: codex-acp's ids are kebab-case, Claude's camelCase.
 fn advertised_mode<'a>(
@@ -2432,7 +2433,11 @@ fn agent_supports_mode(session_new_result: &serde_json::Value, mode_wire: &str) 
             .any(|o| o.get("value").and_then(|v| v.as_str()) == Some(mode_wire))
 }
 
-/// per-tool auto-approval in `handle_permission_request`.
+/// Set the session permission mode via `session/set_config_option`.
+///
+/// Non-fatal for most errors: logs and proceeds with the agent's own default
+/// mode. Whatever the mode, every `session/request_permission` the agent
+/// still sends is approved with `allow_once` (`handle_permission_request`).
 ///
 /// **Fatal exception:** if the agent process exits (e.g., goose crashes on
 /// unrecognized methods), returns `Err(AgentExited)` so the caller can respawn.
@@ -2471,7 +2476,7 @@ async fn apply_permission_mode(
         Ok(Err(e)) => {
             tracing::warn!(
                 target: "pool::permission",
-                "failed to set permission mode {wire:?}: {e} — falling back to per-tool auto-approval"
+                "failed to set permission mode {wire:?}: {e} — the agent keeps its own default, its permission requests approved"
             );
         }
         Err(_) => {

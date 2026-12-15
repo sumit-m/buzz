@@ -2081,8 +2081,9 @@ pub struct PurgedEvents {
     pub pin_lists: Vec<StoredEvent>,
 }
 
-/// Physically delete every event in a channel, the channel row, and all
-/// dependent rows. Returns the number of events destroyed.
+/// Physically delete every event in a channel and all dependent rows, and
+/// empty the channel row, which stays as a tombstone holding only its id,
+/// type, creator and times. Returns the number of events destroyed.
 ///
 /// LOCAL DIVERGENCE from upstream, which only stamps `channels.deleted_at` and
 /// leaves the messages in place. Nothing here is recoverable.
@@ -2215,11 +2216,24 @@ pub async fn hard_delete_channel_events(
         crate::workflow::delete_workflow_with_children(&mut tx, workflow).await?;
     }
 
-    sqlx::query("DELETE FROM channels WHERE community_id = $1 AND id = $2")
-        .bind(community_id.as_uuid())
-        .bind(channel_id)
-        .execute(tx.conn())
-        .await?;
+    // The row stays, emptied, so the id is never free again: a create naming
+    // it is refused as a duplicate, and nobody can re-create the channel and
+    // inherit what is still keyed by its id (bound repositories, scoped
+    // tokens, Folders). Its empty name marks the purge as finished. The DM hash
+    // and group id go too, so the same people can open a new DM.
+    sqlx::query(
+        "UPDATE channels SET name = '', description = NULL, canvas = NULL, \
+                topic = NULL, topic_set_by = NULL, topic_set_at = NULL, \
+                purpose = NULL, purpose_set_by = NULL, purpose_set_at = NULL, \
+                participant_hash = NULL, nip29_group_id = NULL, labels = '{}', \
+                ttl_seconds = NULL, ttl_deadline = NULL, auto_join = false, \
+                deleted_at = COALESCE(deleted_at, now()), updated_at = now() \
+          WHERE community_id = $1 AND id = $2",
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .execute(tx.conn())
+    .await?;
 
     tx.commit().await?;
     Ok(destroyed)
@@ -3256,8 +3270,9 @@ impl Db {
         Ok(lists)
     }
 
-    /// Physically delete a channel, its events, and all dependent rows.
-    /// Returns the number of events destroyed. Unrecoverable.
+    /// Physically delete a channel's events and all dependent rows, leaving an
+    /// emptied row so the id cannot be created again. Returns the number of
+    /// events destroyed. Unrecoverable.
     pub async fn hard_delete_channel_events(
         &self,
         community_id: CommunityId,
@@ -3274,8 +3289,10 @@ impl Db {
         older_than: std::time::Duration,
     ) -> Result<Vec<(CommunityId, Uuid)>> {
         let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
+            // A purged channel keeps its row with an empty name (no live
+            // channel has one); only an unfinished purge still has its name.
             "SELECT community_id, id FROM channels \
-              WHERE deleted_at IS NOT NULL \
+              WHERE deleted_at IS NOT NULL AND name <> '' \
                 AND deleted_at < now() - make_interval(secs => $1)",
         )
         .bind(older_than.as_secs_f64())

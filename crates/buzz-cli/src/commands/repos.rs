@@ -490,21 +490,10 @@ fn compact_repo(
                 .flatten()
         })
     };
-    let tag_values = |name: &str| -> Vec<String> {
-        tags.iter()
-            .filter_map(|tag| {
-                let parts = tag.as_array()?;
-                (parts.first()?.as_str()? == name)
-                    .then(|| parts.get(1)?.as_str().map(String::from))
-                    .flatten()
-            })
-            .collect()
-    };
 
     let id = tag_value("d")?;
     let owner = event.get("pubkey")?.as_str()?.to_string();
-    let clone_url =
-        effective_clone_url(tag_values("clone").first().cloned(), relay_url, &owner, &id);
+    let clone_url = relay_clone_url(relay_url, &owner, &id);
     let checkout = repos_root.and_then(|root| {
         crate::repos_root::find_checkout(root, &id, clone_url.as_deref())
             .map(|path| path.display().to_string())
@@ -748,26 +737,14 @@ fn parse_repo_ref(input: &str) -> (String, Option<String>) {
     }
 }
 
-/// The URL to clone from: the announced one when there is one, else the
-/// relay-hosted default.
+/// The relay-hosted URL of `owner`'s repository `repo_id`.
 ///
-/// Buzz relays serve their own repositories at `<relay>/git/<owner>/<id>`, and
-/// `buzz repos create` publishes no `clone` tag, so an announcement without one
-/// is the normal case rather than a broken repository. Desktop already derives
-/// the same URL for the same reason — see
-/// `desktop/src/features/projects/lib/projectCloneUrl.ts`.
-///
-/// An explicit tag always wins: NIP-34 allows pointing `clone` at another host,
-/// and overriding that would silently clone the wrong repository.
-fn effective_clone_url(
-    announced: Option<String>,
-    relay_url: &str,
-    owner: &str,
-    repo_id: &str,
-) -> Option<String> {
-    if announced.is_some() {
-        return announced;
-    }
+/// Always derived, never taken from the announcement's `clone` tag: anyone can
+/// publish an announcement, and a tag such as `--upload-pack=<cmd>` or a
+/// `file://` or `ext::` URL makes `git clone` run a command as the cloning
+/// agent. Nothing of ours writes a `clone` tag, and other hosts are not a
+/// feature, so the tag is ignored.
+fn relay_clone_url(relay_url: &str, owner: &str, repo_id: &str) -> Option<String> {
     // Only a 64-hex owner addresses a relay-hosted repository; anything else is
     // not ours to guess at.
     if crate::validate::validate_hex64(owner).is_err() {
@@ -913,18 +890,12 @@ pub async fn cmd_clone_repo(
     let repo_id = repo_id.as_str();
     let owner = owner.or(coordinate_owner.as_deref());
     let event = fetch_repo_announcement(client, repo_id, owner).await?;
-    let announced = first_tag_value(&event, "clone").map(String::from);
-    let clone_url = effective_clone_url(
-        announced,
-        client.relay_url(),
-        &event.pubkey.to_hex(),
-        repo_id,
-    )
-    .ok_or_else(|| {
-        CliError::Other(format!(
-            "repository {repo_id:?} publishes no clone URL, so there is nothing to clone"
-        ))
-    })?;
+    let clone_url = relay_clone_url(client.relay_url(), &event.pubkey.to_hex(), repo_id)
+        .ok_or_else(|| {
+            CliError::Other(format!(
+                "repository {repo_id:?} publishes no clone URL, so there is nothing to clone"
+            ))
+        })?;
     let clone_url = clone_url.as_str();
 
     let root = crate::repos_root::resolve_repos_root(repos_dir)
@@ -961,6 +932,7 @@ pub async fn cmd_clone_repo(
     run_git(&[
         "clone",
         "--filter=blob:none",
+        "--",
         clone_url,
         destination
             .to_str()
@@ -1038,8 +1010,8 @@ mod tests {
 
     use super::{
         build_create_announcement, build_protection_tag, build_repo_list_filter,
-        build_updated_repo_announcement, compact_repo, effective_clone_url, empty_listing_note,
-        parse_repo_ref, protection_rules_json, validate_write_response, RepoChange,
+        build_updated_repo_announcement, compact_repo, empty_listing_note, parse_repo_ref,
+        protection_rules_json, relay_clone_url, validate_write_response, RepoChange,
     };
 
     fn signed_repo(tags: Vec<Tag>, content: &str, created_at: u64) -> nostr::Event {
@@ -1481,7 +1453,8 @@ mod tests {
         );
         assert_eq!(
             compact["clone"],
-            serde_json::json!("http://127.0.0.1:3000/git/owner/bee-garden")
+            serde_json::json!(format!("{RELAY}/git/{OTHER_PK}/bee-garden")),
+            "the relay-hosted URL, never the announced tag"
         );
         assert_eq!(compact["channel"], serde_json::json!(CHANNEL));
         // NIP-34 announcements carry no default branch; Desktop's read model
@@ -1547,21 +1520,26 @@ mod tests {
         );
     }
 
-    /// NIP-34 permits pointing `clone` at another host, so an announced URL
-    /// must never be replaced by the relay-hosted guess.
+    /// Anyone can announce a repository, and `git clone` runs commands named
+    /// in its URL (`--upload-pack=`, `ext::`), so the announced tag is never
+    /// what gets cloned.
     #[test]
-    fn an_announced_clone_url_wins_over_the_derived_one() {
-        let announced = Some("https://github.com/someone/mirror.git".to_string());
+    fn an_announced_clone_url_is_ignored() {
+        let event = serde_json::json!({
+            "pubkey": OTHER_PK,
+            "tags": [["d", "mirror"], ["clone", "--upload-pack=touch /tmp/pwned"]],
+        });
+        let compact = compact_repo(&event, None, RELAY, None).expect("projection");
         assert_eq!(
-            effective_clone_url(announced.clone(), RELAY, OTHER_PK, "mirror"),
-            announced
+            compact["clone"],
+            serde_json::json!(format!("{RELAY}/git/{OTHER_PK}/mirror"))
         );
     }
 
-    /// A pubkey that cannot address a relay-hosted repository yields no guess.
+    /// A pubkey that cannot address a relay-hosted repository yields no URL.
     #[test]
     fn a_malformed_owner_produces_no_derived_url() {
-        assert!(effective_clone_url(None, RELAY, "not-a-pubkey", "repo").is_none());
+        assert!(relay_clone_url(RELAY, "not-a-pubkey", "repo").is_none());
     }
 
     /// `repos list` prints the coordinate and nothing else carries the owner,
@@ -1593,7 +1571,7 @@ mod tests {
         std::fs::create_dir_all(&git).expect("fake checkout");
         std::fs::write(
             git.join("config"),
-            "[remote \"origin\"]\n\turl = http://127.0.0.1:3000/git/owner/bee-garden\n",
+            format!("[remote \"origin\"]\n\turl = {RELAY}/git/{OTHER_PK}/bee-garden\n"),
         )
         .expect("fake origin");
         let event = serde_json::json!({

@@ -763,17 +763,22 @@ pub async fn cmd_repo_state(
     if let Some(pk) = owner.or(coordinate_owner.as_deref()) {
         crate::validate::validate_hex64(pk)?;
     }
-    // No `authors`: the **relay** signs kind:30618, not the repository's owner,
-    // so filtering by any user pubkey matches nothing and the command reports
-    // "no ref state published" for every repository that has one. The `p` tag
-    // is no better a filter — it carries the *pusher*, so scoping to the owner
-    // would hide a member's push, which is the change this command exists to
-    // notice. `d` plus newest-wins is what identifies the state.
-    let filter = serde_json::json!({
+    // The **relay** signs kind:30618, not the repository's owner, so filtering
+    // by any user pubkey matches nothing. The `p` tag is no better a filter —
+    // it carries the *pusher*, so scoping to the owner would hide a member's
+    // push, which is the change this command exists to notice. Repository
+    // names are unique in a community, so the relay's event for `d` is the
+    // state. LOCAL DIVERGENCE: the relay's key (NIP-11 `self`) as the author,
+    // since anyone allowed to write repositories can publish a kind:30618 of
+    // their own with this `d` and a newer time; without a `self`, today's read.
+    let mut filter = serde_json::json!({
         "kinds": [KIND_GIT_REPO_STATE],
         "#d": [repo_id],
         "limit": 8,
     });
+    if let Some(relay) = relay_self(client).await {
+        filter["authors"] = serde_json::json!([relay]);
+    }
     let raw = client.query(&filter).await?;
     let mut events = parse_events(&raw)?;
     events.sort_by_key(|event| std::cmp::Reverse(event.created_at));
@@ -784,6 +789,12 @@ pub async fn cmd_repo_state(
     };
     println!("{}", repo_state_json(&event));
     Ok(())
+}
+
+/// The relay's own key from its NIP-11 document, when it advertises one.
+async fn relay_self(client: &BuzzClient) -> Option<String> {
+    let info: serde_json::Value = serde_json::from_str(&client.get_public("/").await.ok()?).ok()?;
+    crate::commands::agents::normalize_relay_self_hex(info.get("self")?.as_str()?).ok()
 }
 
 /// Project a kind:30618 to `{ ref: oid }` plus HEAD.

@@ -50,6 +50,9 @@ async fn sweep(state: &AppState) -> anyhow::Result<()> {
         {
             Ok(purged) => {
                 state.invalidate_channel_deleted_local(community);
+                state
+                    .workflow_engine
+                    .invalidate_channel_workflows(community, channel);
                 info!(%channel, purged_events = purged, "finished a stuck channel delete");
             }
             Err(e) => warn!(%channel, error = %e, "stuck channel delete still fails"),

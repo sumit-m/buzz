@@ -4037,6 +4037,25 @@ async fn clearing_a_channel_destroys_only_its_messages() {
     insert(buzz_core::kind::KIND_SYSTEM_MESSAGE, cleared, "{}").await;
     insert(buzz_core::kind::KIND_CANVAS, cleared, "canvas").await;
     insert(buzz_core::kind::KIND_STREAM_MESSAGE, spared, "other").await;
+    let reported: Vec<u8> =
+        sqlx::query_scalar("SELECT id FROM events WHERE community_id = $1 AND content = 'message'")
+            .bind(community.as_uuid())
+            .fetch_one(&db.pool)
+            .await
+            .expect("message id");
+    sqlx::query(
+        "INSERT INTO moderation_reports (community_id, report_event_id, reporter_pubkey, \
+           target_kind, target_event_id, channel_id, report_type) \
+         VALUES ($1, $2, $3, 'event', $4, $5, 'spam')",
+    )
+    .bind(community.as_uuid())
+    .bind([7u8; 32].as_slice())
+    .bind(&owner)
+    .bind(&reported)
+    .bind(cleared)
+    .execute(&db.pool)
+    .await
+    .expect("report the message");
 
     let destroyed = db
         .clear_channel_events(community, cleared, buzz_core::kind::CLEARED_CHANNEL_KINDS)
@@ -4060,6 +4079,15 @@ async fn clearing_a_channel_destroys_only_its_messages() {
             .await
             .expect("count channel");
     assert_eq!(channel_left, 1, "the channel itself stays");
+
+    let reports: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM moderation_reports WHERE community_id = $1 AND status = 'open'",
+    )
+    .bind(community.as_uuid())
+    .fetch_one(&db.pool)
+    .await
+    .expect("count reports");
+    assert_eq!(reports, 1, "an open report outlives the message it names");
 }
 
 /// LOCAL DIVERGENCE: an upload is unused once no live event, avatar or icon

@@ -2027,8 +2027,6 @@ pub async fn purge_deleted_event(
         "DELETE FROM thread_metadata WHERE community_id = $1 AND event_id = ANY($2)",
         "DELETE FROM push_wake_outbox WHERE community_id = $1 AND event_id = ANY($2)",
         "DELETE FROM push_match_queue WHERE community_id = $1 AND event_id = ANY($2)",
-        "DELETE FROM moderation_reports WHERE community_id = $1 AND target_event_id = ANY($2)",
-        "DELETE FROM moderation_actions WHERE community_id = $1 AND target_event_id = ANY($2)",
     ] {
         // scope-lint: manual: every statement in the list filters community_id = $1
         sqlx::query(statement)
@@ -2064,8 +2062,9 @@ pub struct PurgedEvents {
 ///
 /// Migrations 0102–0104 dropped the foreign keys into `channels`, cascades
 /// included, so every dependent row is deleted here explicitly:
-/// `thread_metadata`, `moderation_reports`, `moderation_actions`, and the two
-/// that used to cascade, `channel_members` and `personal_read_frontiers`.
+/// `thread_metadata`, and the two that used to cascade, `channel_members` and
+/// `personal_read_frontiers`. Moderation reports and actions stay: they hold
+/// no message text, and an open report must outlive the message it names.
 /// `workflows.channel_id` is nulled rather than deleted — a workflow outlives
 /// the channel it happened to post into.
 ///
@@ -2095,8 +2094,6 @@ pub async fn hard_delete_channel_events(
         "DELETE FROM push_match_queue WHERE community_id = $1 AND event_id IN \
          (SELECT id FROM events WHERE community_id = $1 AND channel_id = $2)",
         "DELETE FROM thread_metadata WHERE community_id = $1 AND channel_id = $2",
-        "DELETE FROM moderation_reports WHERE community_id = $1 AND channel_id = $2",
-        "DELETE FROM moderation_actions WHERE community_id = $1 AND channel_id = $2",
         "DELETE FROM channel_members WHERE community_id = $1 AND channel_id = $2",
         "DELETE FROM personal_read_frontiers WHERE community_id = $1 AND channel_id = $2",
         "UPDATE workflows SET channel_id = NULL \
@@ -2206,8 +2203,6 @@ pub async fn clear_channel_events(
         "DELETE FROM thread_metadata WHERE community_id = $1 AND event_id = ANY($2)",
         "DELETE FROM push_wake_outbox WHERE community_id = $1 AND event_id = ANY($2)",
         "DELETE FROM push_match_queue WHERE community_id = $1 AND event_id = ANY($2)",
-        "DELETE FROM moderation_reports WHERE community_id = $1 AND target_event_id = ANY($2)",
-        "DELETE FROM moderation_actions WHERE community_id = $1 AND target_event_id = ANY($2)",
         "DELETE FROM events WHERE community_id = $1 AND id = ANY($2)",
     ] {
         // scope-lint: manual: every statement in the list filters community_id = $1

@@ -4140,9 +4140,13 @@ async fn media_becomes_unused_when_its_messages_go() {
         .clear_channel_events(community, channel, buzz_core::kind::CLEARED_CHANNEL_KINDS)
         .await
         .expect("clear");
-    assert_eq!(purged.media, vec![attached.clone()]);
     assert_eq!(
-        db.unused_media(community, &purged.media)
+        purged.media,
+        vec![(attached.clone(), message.created_at.as_secs() as i64)],
+        "each hash comes with the time of the message that attached it"
+    );
+    assert_eq!(
+        db.unused_media(community, std::slice::from_ref(&attached))
             .await
             .expect("unused after clear"),
         vec![attached.clone()]

@@ -2,7 +2,9 @@
 //! Upstream keeps every blob forever.
 //!
 //! Two triggers, one primitive. A delete or channel clear hands over the
-//! hashes its messages attached, reclaimed at once. A background task, its
+//! hashes its messages attached, reclaimed at once unless uploaded again
+//! since the message (a repeat upload re-stamps the sidecar: someone is about
+//! to attach it). A background task, its
 //! first run one [`SWEEP_INTERVAL`] after startup, walks every community's
 //! media sidecars (`_meta/<community>/<sha256>.json`, written for every
 //! upload) and reclaims the unused ones older than [`SWEEP_GRACE`], so a file
@@ -32,6 +34,10 @@ use crate::state::AppState;
 pub const SWEEP_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
 /// How often the sweep walks every upload, the first time after one interval.
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// How far behind the relay a client's clock may run: a message's time is
+/// the client's, its upload's the relay's, so a file uploaded just before
+/// posting can look up to this much newer than its message.
+const CLOCK_SKEW_SECS: i64 = 60;
 /// One relay of several sweeps at a time.
 const SWEEP_LOCK_KEY: i64 = 0x4255_5A5A_4D47_4331;
 const LIST_PAGE: usize = 1000;
@@ -59,14 +65,23 @@ fn mode() -> Mode {
     })
 }
 
-/// Reclaim what a delete just stopped using, off the request path.
-pub fn reclaim_after_delete(state: &Arc<AppState>, community: CommunityId, hashes: Vec<String>) {
+/// Reclaim what a delete just stopped using, off the request path. Each hash
+/// comes with the time of the newest destroyed message that attached it.
+pub fn reclaim_after_delete(
+    state: &Arc<AppState>,
+    community: CommunityId,
+    hashes: Vec<(String, i64)>,
+) {
     if hashes.is_empty() || mode() == Mode::Off {
         return;
     }
+    let hashes: Vec<(String, i64)> = hashes
+        .into_iter()
+        .map(|(sha, posted)| (sha, posted.saturating_add(CLOCK_SKEW_SECS)))
+        .collect();
     let state = Arc::clone(state);
     tokio::spawn(async move {
-        if let Err(e) = reclaim(&state, community, &hashes, None).await {
+        if let Err(e) = reclaim(&state, community, &hashes).await {
             warn!(error = %e, "media reclaim after delete failed");
         }
     });
@@ -127,8 +142,9 @@ async fn sweep(state: &AppState) -> anyhow::Result<usize> {
         sidecars.sort();
         for group in sidecars.chunk_by(|a, b| a.0 == b.0) {
             let community = group[0].0;
-            let hashes: Vec<String> = group.iter().map(|(_, sha)| sha.clone()).collect();
-            reclaimed += reclaim(state, community, &hashes, Some(cutoff)).await?;
+            let hashes: Vec<(String, i64)> =
+                group.iter().map(|(_, sha)| (sha.clone(), cutoff)).collect();
+            reclaimed += reclaim(state, community, &hashes).await?;
         }
         match page.next_continuation_token {
             Some(next) if page.is_truncated => token = Some(next),
@@ -137,24 +153,25 @@ async fn sweep(state: &AppState) -> anyhow::Result<usize> {
     }
 }
 
-/// Reclaim each of `hashes` nothing in `community` uses, when uploaded at or
-/// before `uploaded_by` (any age when `None`). Returns how many went.
+/// Reclaim each of `hashes` nothing in `community` uses, when its sidecar
+/// was stamped at or before the time paired with it. Returns how many went.
 async fn reclaim(
     state: &AppState,
     community: CommunityId,
-    hashes: &[String],
-    uploaded_by: Option<i64>,
+    hashes: &[(String, i64)],
 ) -> anyhow::Result<usize> {
     let storage = &state.media_storage;
+    let cutoffs: std::collections::HashMap<&str, i64> =
+        hashes.iter().map(|(sha, at)| (sha.as_str(), *at)).collect();
+    let names: Vec<String> = hashes.iter().map(|(sha, _)| sha.clone()).collect();
     let mut reclaimed = 0;
-    for sha in state.db.unused_media(community, hashes).await? {
-        if let Some(cutoff) = uploaded_by {
-            if uploaded_at(storage, community, &sha)
-                .await
-                .is_some_and(|at| at > cutoff)
-            {
-                continue;
-            }
+    for sha in state.db.unused_media(community, &names).await? {
+        let cutoff = cutoffs.get(sha.as_str()).copied().unwrap_or(i64::MIN);
+        if uploaded_at(storage, community, &sha)
+            .await
+            .is_some_and(|at| at > cutoff)
+        {
+            continue;
         }
         if mode() == Mode::Report {
             info!(community = %community, sha256 = %sha, "media unused (report only)");

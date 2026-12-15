@@ -3995,8 +3995,9 @@ async fn deleting_a_repo_marks_its_name_until_its_objects_are_gone() {
 }
 
 /// LOCAL DIVERGENCE: hard-deleting a channel takes its members and read
-/// frontiers too. Both used to cascade from `channels`; migrations 0102–0104
-/// dropped those foreign keys, so the delete names them itself.
+/// frontiers too (both used to cascade from `channels`; migrations 0102–0104
+/// dropped those foreign keys, so the delete names them itself), its
+/// activity heads, its artifacts, and its workflows with their runs.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn hard_deleting_a_channel_leaves_no_members_or_read_frontiers() {
@@ -4048,6 +4049,47 @@ async fn hard_deleting_a_channel_leaves_no_members_or_read_frontiers() {
     .execute(writer.conn())
     .await
     .expect("seed read frontier");
+    let artifact = uuid::Uuid::new_v4();
+    for (seed, sql) in [
+        (
+            "thread head",
+            "INSERT INTO thread_heads (community_id, root_id, channel_id, activity_text, updated_at) \
+             VALUES ($1, decode(repeat('01', 32), 'hex'), $2, 'secret', now())",
+        ),
+        (
+            "channel head",
+            "INSERT INTO channel_heads (community_id, channel_id, head_text, updated_at) \
+             VALUES ($1, $2, 'secret', now())",
+        ),
+        (
+            "artifact head",
+            "INSERT INTO artifact_heads (community_id, artifact_id, event_id, channel_id, artifact_type) \
+             VALUES ($1, $3, decode(repeat('02', 32), 'hex'), $2, 'canvas')",
+        ),
+        (
+            "artifact revision",
+            "INSERT INTO artifact_revisions (community_id, event_id, artifact_id) \
+             VALUES ($1, decode(repeat('03', 32), 'hex'), $3)",
+        ),
+        (
+            "workflow",
+            "INSERT INTO workflows (community_id, id, name, owner_pubkey, channel_id, definition, \
+             definition_hash) VALUES ($1, $3, 'watch', decode(repeat('07', 32), 'hex'), $2, '{}', '\\x00')",
+        ),
+        (
+            "workflow run",
+            "INSERT INTO workflow_runs (community_id, workflow_id, channel_id, status, trigger_context) \
+             VALUES ($1, $3, $2, 'completed', '{\"text\": \"secret\"}')",
+        ),
+    ] {
+        sqlx::query(sql)
+            .bind(community.as_uuid())
+            .bind(channel)
+            .bind(artifact)
+            .execute(writer.conn())
+            .await
+            .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    }
     writer.commit().await.expect("commit seeded children");
 
     // A delete whose purge failed leaves the channel soft-deleted; the
@@ -4088,6 +4130,31 @@ async fn hard_deleting_a_channel_leaves_no_members_or_read_frontiers() {
             "personal_read_frontiers",
             "SELECT count(*) FROM personal_read_frontiers \
              WHERE community_id = $1 AND channel_id = $2",
+        ),
+        (
+            "thread_heads",
+            "SELECT count(*) FROM thread_heads WHERE community_id = $1 AND channel_id = $2",
+        ),
+        (
+            "channel_heads",
+            "SELECT count(*) FROM channel_heads WHERE community_id = $1 AND channel_id = $2",
+        ),
+        (
+            "artifact_heads",
+            "SELECT count(*) FROM artifact_heads WHERE community_id = $1 AND channel_id = $2",
+        ),
+        (
+            "artifact_revisions",
+            "SELECT count(*) FROM artifact_revisions WHERE community_id = $1 \
+             AND event_id = decode(repeat('03', 32), 'hex') AND $2::uuid IS NOT NULL",
+        ),
+        (
+            "workflows",
+            "SELECT count(*) FROM workflows WHERE community_id = $1 AND channel_id = $2",
+        ),
+        (
+            "workflow_runs",
+            "SELECT count(*) FROM workflow_runs WHERE community_id = $1 AND channel_id = $2",
         ),
     ] {
         let left: i64 = sqlx::query_scalar(count)
@@ -4167,6 +4234,41 @@ async fn clearing_a_channel_destroys_only_its_messages() {
     .execute(&db.pool)
     .await
     .expect("report the message");
+    for (seed, sql) in [
+        (
+            "thread head",
+            "INSERT INTO thread_heads (community_id, root_id, channel_id, activity_id, activity_text, \
+             updated_at) VALUES ($1, decode(repeat('01', 32), 'hex'), $3, $2, 'message', now())",
+        ),
+        (
+            "channel head",
+            "INSERT INTO channel_heads (community_id, channel_id, head_id, head_text, updated_at) \
+             VALUES ($1, $3, $2, 'message', now())",
+        ),
+        (
+            "thread frontier",
+            "INSERT INTO personal_read_frontiers (community_id, actor, channel_id, root_id) \
+             VALUES ($1, decode(repeat('07', 32), 'hex'), $3, $2)",
+        ),
+        (
+            "finished run",
+            "INSERT INTO workflow_runs (community_id, workflow_id, status, trigger_event_id, \
+             trigger_context) VALUES ($1, gen_random_uuid(), 'completed', $2, '{\"text\": \"message\"}')",
+        ),
+        (
+            "running run",
+            "INSERT INTO workflow_runs (community_id, workflow_id, status, trigger_event_id, \
+             trigger_context) VALUES ($1, gen_random_uuid(), 'running', $2, '{\"text\": \"message\"}')",
+        ),
+    ] {
+        sqlx::query(sql)
+            .bind(community.as_uuid())
+            .bind(&reported)
+            .bind(cleared)
+            .execute(&db.pool)
+            .await
+            .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    }
 
     let destroyed = db
         .clear_channel_events(community, cleared, buzz_core::kind::CLEARED_CHANNEL_KINDS)
@@ -4199,6 +4301,139 @@ async fn clearing_a_channel_destroys_only_its_messages() {
     .await
     .expect("count reports");
     assert_eq!(reports, 1, "an open report outlives the message it names");
+
+    for (what, sql, expected) in [
+        (
+            "heads naming the message",
+            "SELECT (SELECT count(*) FROM thread_heads WHERE community_id = $1 AND activity_id = $2) \
+             + (SELECT count(*) FROM channel_heads WHERE community_id = $1 AND head_id = $2)",
+            0,
+        ),
+        (
+            "the message's thread frontier",
+            "SELECT count(*) FROM personal_read_frontiers WHERE community_id = $1 AND root_id = $2",
+            0,
+        ),
+        (
+            "runs that still hold its text",
+            "SELECT count(*) FROM workflow_runs WHERE community_id = $1 AND trigger_event_id = $2 \
+             AND trigger_context IS NOT NULL",
+            1,
+        ),
+    ] {
+        let left: i64 = sqlx::query_scalar(sql)
+            .bind(community.as_uuid())
+            .bind(&reported)
+            .fetch_one(&db.pool)
+            .await
+            .expect("count");
+        assert_eq!(left, expected, "{what}");
+    }
+}
+
+/// LOCAL DIVERGENCE: purging a message takes its replies off the channel's
+/// pin list too (the soft delete took the message itself), and the list comes
+/// back rewritten for the relay to fan out.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn purging_a_message_unpins_its_replies() {
+    use crate::channel::{ChannelType, ChannelVisibility};
+    use nostr::{EventBuilder, Keys, Kind, Tag};
+
+    let db = setup_db().await;
+    let community = CommunityId::from_uuid(make_community(&db.pool).await);
+    let relay = Keys::generate();
+    let owner = Keys::generate();
+    let channel = db
+        .create_channel(
+            crate::Scope::Home(community),
+            "pinned",
+            ChannelType::Stream,
+            ChannelVisibility::Open,
+            None,
+            &owner.public_key().to_bytes(),
+            None,
+        )
+        .await
+        .expect("create channel")
+        .id;
+    let h = Tag::parse(["h", &channel.to_string()]).expect("h tag");
+    let message = |content: &str| {
+        EventBuilder::new(
+            Kind::Custom(buzz_core::kind::KIND_STREAM_MESSAGE as u16),
+            content,
+        )
+        .tags(vec![h.clone()])
+        .sign_with_keys(&owner)
+        .expect("sign message")
+    };
+    let at = |event: &nostr::Event| {
+        chrono::DateTime::from_timestamp(event.created_at.as_secs() as i64, 0).expect("time")
+    };
+    let root = message("root");
+    db.insert_event(crate::Scope::Channel(community, channel), &root)
+        .await
+        .expect("insert root");
+    let reply = message("reply");
+    crate::event::insert_event_with_thread_metadata(
+        &db.pool,
+        community,
+        &reply,
+        Some(channel),
+        Some(crate::event::ThreadMetadataParams {
+            event_id: reply.id.as_bytes(),
+            event_created_at: at(&reply),
+            channel_id: channel,
+            parent_event_id: Some(root.id.as_bytes()),
+            parent_event_created_at: Some(at(&root)),
+            root_event_id: Some(root.id.as_bytes()),
+            root_event_created_at: Some(at(&root)),
+            depth: 1,
+            broadcast: false,
+        }),
+    )
+    .await
+    .expect("insert reply");
+    let command = EventBuilder::new(Kind::Custom(buzz_core::kind::KIND_PIN_MESSAGE as u16), "")
+        .tags(vec![
+            h.clone(),
+            Tag::parse(["e", &reply.id.to_hex()]).expect("e tag"),
+        ])
+        .sign_with_keys(&owner)
+        .expect("sign pin");
+    let notice = EventBuilder::new(
+        Kind::Custom(buzz_core::kind::KIND_SYSTEM_MESSAGE as u16),
+        reply.id.to_hex(),
+    )
+    .tags(vec![h])
+    .sign_with_keys(&relay)
+    .expect("sign notice");
+    db.apply_pin_command(
+        crate::Scope::Channel(community, channel),
+        &command,
+        reply.id.as_bytes(),
+        crate::pins::PinChange::Pin { notice: &notice },
+        &relay,
+    )
+    .await
+    .expect("pin the reply");
+
+    let purged = db
+        .purge_deleted_event(community, root.id.as_bytes(), None, &relay)
+        .await
+        .expect("purge");
+    assert!(purged.ids.contains(&reply.id.as_bytes().to_vec()));
+    let [list] = purged.pin_lists.as_slice() else {
+        panic!("one rewritten pin list, got {}", purged.pin_lists.len());
+    };
+    assert!(
+        !list
+            .event
+            .tags
+            .iter()
+            .any(|tag| tag.as_slice().first().is_some_and(|name| name == "e")),
+        "the pin list names no purged reply"
+    );
 }
 
 /// LOCAL DIVERGENCE: an upload is unused once no live event, avatar or icon

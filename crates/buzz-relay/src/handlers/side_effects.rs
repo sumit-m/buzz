@@ -3310,6 +3310,10 @@ async fn handle_delete_group(
     // Clear both membership and accessible-channels caches. A stale
     // is_member=true entry would point at a channel row that no longer exists.
     state.invalidate_channel_deleted(tenant);
+    // LOCAL DIVERGENCE: the purge deleted the channel's workflows.
+    state
+        .workflow_engine
+        .invalidate_channel_workflows(tenant.community(), channel_id);
 
     info!(
         channel = %channel_id,
@@ -4069,10 +4073,20 @@ pub(crate) async fn persist_deletion(
         // hidden, so a failure here is logged rather than refused.
         match state
             .db
-            .purge_deleted_event(tenant.community(), &planned.id, planned.root_id.as_deref())
+            .purge_deleted_event(
+                tenant.community(),
+                &planned.id,
+                planned.root_id.as_deref(),
+                &state.relay_keypair,
+            )
             .await
         {
             Ok(purged) => {
+                // Cascaded replies leave the pin list too (the target left it
+                // with the soft delete).
+                for list in &purged.pin_lists {
+                    super::pins::dispatch_list(tenant, state, list).await;
+                }
                 if let Some(channel_id) = planned.target.channel_id {
                     emit_cascade_deletion(tenant, state, channel_id, purged.ids);
                 }

@@ -403,10 +403,21 @@ fn prefers_basic_when_the_server_offers_it() {
     let event: serde_json::Value =
         serde_json::from_slice(&json).expect("password decodes to a JSON event");
     assert_eq!(event["kind"], 27235);
+    // Git does not ask again after a 401, so the one token must outlast a
+    // slow push: it is signed ahead, within the relay's 120 s window.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let ahead = event["created_at"].as_u64().expect("created_at") as i64 - now as i64;
+    assert!(
+        (50..=60).contains(&ahead),
+        "a Basic token is signed 60 s ahead, got {ahead}"
+    );
 
     assert!(
         stdout.contains("ephemeral=true"),
-        "a 60-second token must not be persisted to a credential store:\n{stdout}"
+        "a short-lived token must not be persisted to a credential store:\n{stdout}"
     );
 }
 

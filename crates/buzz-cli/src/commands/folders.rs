@@ -49,13 +49,17 @@ fn plain(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
-/// The channel's Folders in this community, by name.
-fn list_in(registry: &str, relay: &str, root: &Path, channel: &str) -> Vec<Folder> {
-    let Ok(registry) = serde_json::from_str::<Registry>(registry) else {
-        return Vec::new();
-    };
+/// The channel's Folders in this community, by name. An unparsable list is
+/// an error, not an empty one.
+fn list_in(
+    registry: &str,
+    relay: &str,
+    root: &Path,
+    channel: &str,
+) -> Result<Vec<Folder>, serde_json::Error> {
+    let registry = serde_json::from_str::<Registry>(registry)?;
     let Some(community) = community_of(relay) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut found: Vec<Folder> = registry
         .folders
@@ -70,7 +74,7 @@ fn list_in(registry: &str, relay: &str, root: &Path, channel: &str) -> Vec<Folde
         .collect();
     found.sort_by(|a, b| a.name.cmp(&b.name));
     found.dedup_by(|a, b| a.name == b.name);
-    found
+    Ok(found)
 }
 
 /// `buzz folders list --channel <uuid>`: a JSON array of `{name, path}`.
@@ -84,7 +88,12 @@ pub fn cmd_list(channel: &str, relay: Option<&str>) -> Result<(), CliError> {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from(DEFAULT_ROOT));
             match std::fs::read_to_string(&registry) {
-                Ok(text) => list_in(&text, relay, &root, channel),
+                Ok(text) => list_in(&text, relay, &root, channel).map_err(|e| {
+                    CliError::Other(format!(
+                        "the Folders list {} is not readable: {e}",
+                        Path::new(&registry).display()
+                    ))
+                })?,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
                 Err(e) => {
                     return Err(CliError::Other(format!(
@@ -121,7 +130,7 @@ mod tests {
             ]}}"#
         );
         let root = Path::new("/srv/buzz-folders");
-        let found = list_in(&registry, "wss://Buzz.Example.org/", root, CHANNEL);
+        let found = list_in(&registry, "wss://Buzz.Example.org/", root, CHANNEL).unwrap();
         assert_eq!(
             found,
             vec![
@@ -135,7 +144,7 @@ mod tests {
                 },
             ]
         );
-        assert!(list_in("not json", "wss://buzz.example.org", root, CHANNEL).is_empty());
+        assert!(list_in("not json", "wss://buzz.example.org", root, CHANNEL).is_err());
         assert_eq!(
             community_of("localhost:8443"),
             Some("localhost:8443".into())

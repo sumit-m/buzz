@@ -793,7 +793,7 @@ pub fn tenant_prefixes(community: Uuid) -> [String; 3] {
 
 /// Whether one bucket key is a tenant-owned binding of `community` in the
 /// exact writer taxonomy: a media sidecar, an upload record, or a Git
-/// repository pointer. A malformed key under a tenant prefix is NOT owned —
+/// repository's pointer or (this fork) its own objects. A malformed key under a tenant prefix is NOT owned —
 /// deletion fails closed on shapes this binary did not write.
 pub fn is_tenant_owned_key(community: Uuid, key: &str) -> bool {
     match classify_key(key) {
@@ -803,17 +803,18 @@ pub fn is_tenant_owned_key(community: Uuid, key: &str) -> bool {
         | KeyClass::Auxiliary {
             community: owner, ..
         } => owner == community,
-        KeyClass::Unknown => git_pointer_community(key) == Some(community),
+        KeyClass::Unknown => git_repo_community(key) == Some(community),
         KeyClass::Blob { .. } | KeyClass::Thumb { .. } => false,
     }
 }
 
 /// Whether one bucket key belongs to the fleet's known writer taxonomy:
-/// blob/thumb/sidecar/upload shapes, any community's Git pointer, shared Git
+/// blob/thumb/sidecar/upload shapes, any community's Git pointer or repo
+/// objects, shared Git
 /// CAS data, or a `probe/` connectivity key.
 pub fn is_known_fleet_key(key: &str) -> bool {
     !matches!(classify_key(key), KeyClass::Unknown)
-        || git_pointer_community(key).is_some()
+        || git_repo_community(key).is_some()
         || is_known_git_shared_key(key)
         || key.starts_with("probe/")
 }
@@ -876,7 +877,7 @@ where
     Ok(outcome)
 }
 
-fn git_pointer_community(key: &str) -> Option<Uuid> {
+fn git_repo_community(key: &str) -> Option<Uuid> {
     let mut parts = key.split('/');
     if parts.next()? != "repos" {
         return None;
@@ -884,7 +885,17 @@ fn git_pointer_community(key: &str) -> Option<Uuid> {
     let community = parse_canonical_uuid(parts.next()?)?;
     let owner = parts.next()?;
     let repo = parts.next()?;
-    let pointer = parts.next()?;
+    // LOCAL DIVERGENCE (sumit-m/buzz): beside its pointer, a repository
+    // keeps its packs, indexes and manifests under its own prefix
+    // (`<repo>/{packs,idx,manifests}/<digest>`), so they belong to its
+    // community too.
+    let repo_key = match (parts.next()?, parts.next()) {
+        ("pointer", None) => true,
+        ("packs" | "idx" | "manifests", Some(digest)) => {
+            digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+        }
+        _ => false,
+    };
     if parts.next().is_some()
         || owner.len() != 64
         || !owner.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -895,7 +906,7 @@ fn git_pointer_community(key: &str) -> Option<Uuid> {
         || !repo
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-        || pointer != "pointer"
+        || !repo_key
     {
         return None;
     }
@@ -931,6 +942,16 @@ mod deletion_taxonomy_tests {
         assert!(is_tenant_owned_key(
             target,
             &format!("repos/{target}/{}/repo/pointer", "b".repeat(64))
+        ));
+        for dir in ["packs", "idx", "manifests"] {
+            let key = format!("repos/{target}/{}/repo/{dir}/{sha}", "b".repeat(64));
+            assert!(is_tenant_owned_key(target, &key), "{key}");
+            assert!(!is_tenant_owned_key(other, &key), "{key}");
+            assert!(is_known_fleet_key(&key), "{key}");
+        }
+        assert!(!is_tenant_owned_key(
+            target,
+            &format!("repos/{target}/{}/repo/packs/short", "b".repeat(64))
         ));
         // Another tenant's bindings and shared CAS are never owned.
         assert!(!is_tenant_owned_key(

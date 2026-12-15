@@ -11,9 +11,11 @@
 //!
 //! Emitting any `cargo:rerun-if-changed` replaces cargo's default (rerun when
 //! any file in the package changes), so the list below has to restore it —
-//! `src` for edits — and then add what the default misses: `HEAD` moves and
-//! `index` writes, so committing or staging refreshes the hash and clears the
-//! `-dirty` suffix instead of leaving a clean tree reporting itself dirty.
+//! `src` for edits — and then add what the default misses: the HEAD reflog,
+//! which every commit, checkout and reset appends to (plain `HEAD` does not
+//! change on a commit), so the hash refreshes and the `-dirty` suffix clears
+//! instead of leaving a clean tree reporting itself dirty. Not the index: a
+//! `git add` changes no answer here and would only recompile.
 
 use std::process::Command;
 
@@ -42,13 +44,7 @@ fn main() {
     println!("cargo:rustc-env=BUZZ_CLI_GIT_SHA={sha}");
     println!("cargo:rustc-env=BUZZ_CLI_BUILT_AT={built}");
 
-    for path in [
-        "src",
-        "Cargo.toml",
-        "build.rs",
-        "../../.git/HEAD",
-        "../../.git/index",
-    ] {
+    for path in ["src", "Cargo.toml", "build.rs", "../../.git/logs/HEAD"] {
         println!("cargo:rerun-if-changed={path}");
     }
 }

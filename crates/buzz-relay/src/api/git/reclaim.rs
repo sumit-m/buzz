@@ -132,13 +132,23 @@ pub async fn reconcile_to_manifest(
     let floor = push_started_at - Duration::minutes(CLOCK_SKEW_MARGIN_MINUTES);
     let doomed = plan_reclamation(scope, &live, &listed, floor);
 
-    let mut reclaimed = Reclaimed::default();
-    for object in doomed {
-        store.delete_object(&object.key).await?;
-        reclaimed.objects += 1;
-        reclaimed.bytes = reclaimed.bytes.saturating_add(object.size);
-    }
-    Ok(reclaimed)
+    delete_all(store, &doomed).await
+}
+
+/// One `DeleteObjects` round for `objects`, counted as freed only once it
+/// has succeeded.
+async fn delete_all(
+    store: &GitStore,
+    objects: &[&StoredObject],
+) -> Result<Reclaimed, super::store::StoreError> {
+    let keys: Vec<String> = objects.iter().map(|object| object.key.clone()).collect();
+    store.delete_objects(&keys).await?;
+    Ok(Reclaimed {
+        objects: objects.len(),
+        bytes: objects
+            .iter()
+            .fold(0, |bytes, object| bytes.saturating_add(object.size)),
+    })
 }
 
 /// Listing rounds a delete makes before it reports the prefix as not empty.
@@ -164,17 +174,15 @@ pub async fn delete_repo_objects(
             .list_prefix(&scope.key_prefix(), MAX_REPO_OBJECTS)
             .await?;
         let owned: Vec<_> = listed
-            .into_iter()
+            .iter()
             .filter(|object| scope.contains(&object.key))
             .collect();
         if owned.is_empty() {
             return Ok(reclaimed);
         }
-        for object in owned {
-            store.delete_object(&object.key).await?;
-            reclaimed.objects += 1;
-            reclaimed.bytes = reclaimed.bytes.saturating_add(object.size);
-        }
+        let freed = delete_all(store, &owned).await?;
+        reclaimed.objects += freed.objects;
+        reclaimed.bytes = reclaimed.bytes.saturating_add(freed.bytes);
     }
     Err(super::store::StoreError::Backend(
         s3::error::S3Error::HttpFailWithBody(

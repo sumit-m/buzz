@@ -2956,36 +2956,59 @@ pub async fn run_prompt_task(
                 resolve_new_session_channel_context(resolved_channel_info.as_ref()).await;
             title_channel = resolved_channel;
             origin_channel_type = resolved_channel_type;
-            if let Some(owner) = ctx.agent_owner_pubkey.as_ref() {
-                huddle_instructions = fetch_huddle_instructions(cid, owner, &ctx.rest_client).await;
-            }
-            // A confirmed DM never receives a canvas section; an undeterminable
-            // channel type fails closed as a DM for the same reason.
-            if needs_canvas && !is_dm {
-                if let Ok(Some(section)) =
-                    fetch_canvas_section(cid, &ctx.rest_client, CanvasRender::Birth).await
-                {
-                    pending_canvas = Some((scope.clone(), section));
+            // LOCAL DIVERGENCE: the new session's reads run together, not
+            // one after another. A confirmed DM never receives a canvas
+            // section; an undeterminable channel type fails closed as a DM for
+            // the same reason.
+            let huddle = async {
+                match ctx.agent_owner_pubkey.as_ref() {
+                    Some(owner) => {
+                        Some(fetch_huddle_instructions(cid, owner, &ctx.rest_client).await)
+                    }
+                    None => None,
                 }
-            }
-            if needs_facts && !is_dm {
-                if let Ok(Some(section)) = crate::facts_fetch::fetch_facts_section(
-                    cid,
-                    &ctx.rest_client,
-                    crate::facts_fetch::FactsRender::Birth,
-                )
-                .await
-                {
-                    pending_facts = Some((scope.clone(), section));
+            };
+            let canvas = async {
+                if needs_canvas && !is_dm {
+                    fetch_canvas_section(cid, &ctx.rest_client, CanvasRender::Birth)
+                        .await
+                        .ok()
+                        .flatten()
+                } else {
+                    None
                 }
+            };
+            let facts = async {
+                if needs_facts && !is_dm {
+                    crate::facts_fetch::fetch_facts_section(
+                        cid,
+                        &ctx.rest_client,
+                        crate::facts_fetch::FactsRender::Birth,
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                } else {
+                    None
+                }
+            };
+            let repositories = async {
+                needs_repos
+                    && !is_dm
+                    && crate::repos_probe::channel_has_repositories(cid, &ctx.rest_client).await
+            };
+            let (huddle, canvas, facts, has_repositories) =
+                tokio::join!(huddle, canvas, facts, repositories);
+            if let Some(huddle) = huddle {
+                huddle_instructions = huddle;
             }
+            pending_canvas = canvas.map(|section| (scope.clone(), section));
+            pending_facts = facts.map(|section| (scope.clone(), section));
             // LOCAL DIVERGENCE: the channel's Folders ride with its
             // repositories, in the same per-session slot (folders.rs).
             if needs_repos && !is_dm {
                 let repositories =
-                    crate::repos_probe::channel_has_repositories(cid, &ctx.rest_client)
-                        .await
-                        .then(|| crate::repos_probe::repositories_section(cid));
+                    has_repositories.then(|| crate::repos_probe::repositories_section(cid));
                 let folders = crate::folders::channel_has_folders(cid)
                     .then(|| crate::folders::folders_section(cid));
                 let sections: Vec<String> = [repositories, folders].into_iter().flatten().collect();
@@ -4724,11 +4747,15 @@ async fn fetch_conversation_context_for_target(
             if channel_limit == 0 {
                 return None;
             }
+            // The exact total only for the session's first window: later
+            // windows carry what is new since, so a `/count` per turn buys a
+            // number the agent already has.
             fetch_channel_context(
                 channel_id,
                 channel_limit,
                 ctx.agent_keys.public_key(),
                 &ctx.rest_client,
+                delivered_ids.is_empty(),
             )
             .await
         }
@@ -5152,6 +5179,7 @@ async fn fetch_channel_context(
     limit: u32,
     agent_pubkey: nostr::PublicKey,
     rest: &RestClient,
+    exact_total: bool,
 ) -> Option<ConversationContext> {
     fetch_channel_context_with(
         channel_id,
@@ -5159,6 +5187,7 @@ async fn fetch_channel_context(
         agent_pubkey,
         |filters| async move { rest.query(&filters).await },
         |filters| async move { rest.count(&filters).await },
+        exact_total,
     )
     .await
 }
@@ -5168,13 +5197,14 @@ async fn fetch_channel_context(
 /// Mirrors [`fetch_thread_context_with`]: fetch `limit + 1` messages so an
 /// extra one *proves* truncation without trusting a boundary equality, pin the
 /// agent's own newest message when it falls outside the window, then upgrade
-/// the total with a best-effort `/count`.
+/// the total with a best-effort `/count` when `exact_total` asks for it.
 async fn fetch_channel_context_with<Query, QueryFut, Count, CountFut>(
     channel_id: Uuid,
     limit: u32,
     agent_pubkey: nostr::PublicKey,
     query: Query,
     count: Count,
+    exact_total: bool,
 ) -> Option<ConversationContext>
 where
     Query: Fn(Vec<nostr::Filter>) -> QueryFut,
@@ -5227,7 +5257,7 @@ where
         total, truncated, ..
     } = &mut context
     {
-        if *truncated {
+        if *truncated && exact_total {
             let count_filter = messages_filter.clone().limit(0);
             if let Some(exact) = fetch_exact_count(channel_id, &count_filter, &count).await {
                 // Never render an impossible label like `51 of 50 messages`:
@@ -8146,6 +8176,7 @@ f",
                 std::future::ready(Ok(json.clone()))
             },
             |_filters| std::future::ready(Ok(json!({ "count": 0 }))),
+            true,
         )
         .await
         .expect("channel context");
@@ -8174,6 +8205,7 @@ f",
                 assert!(count.get("authors").is_none());
                 std::future::ready(Ok(json!({ "count": 812 })))
             },
+            true,
         )
         .await
         .expect("channel context");
@@ -8210,6 +8242,7 @@ f",
             agent.public_key(),
             move |_filters| std::future::ready(Ok(json.clone())),
             |_filters| std::future::ready(Ok(json!({ "count": 1 }))),
+            true,
         )
         .await
         .expect("channel context");
@@ -8241,6 +8274,7 @@ f",
                     "count unavailable".into(),
                 )))
             },
+            true,
         )
         .await
         .expect("channel context");

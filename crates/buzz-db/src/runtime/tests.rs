@@ -3935,6 +3935,27 @@ async fn hard_deleting_a_channel_leaves_no_members_or_read_frontiers() {
     .expect("seed read frontier");
     writer.commit().await.expect("commit seeded children");
 
+    // A delete whose purge failed leaves the channel soft-deleted; the
+    // relay's sweep finds it once it is old enough and finishes it.
+    sqlx::query("UPDATE channels SET deleted_at = now() WHERE community_id = $1 AND id = $2")
+        .bind(community.as_uuid())
+        .bind(channel)
+        .execute(&db.pool)
+        .await
+        .expect("soft delete");
+    let stuck = |age: u64| db.stuck_channel_deletes(std::time::Duration::from_secs(age));
+    assert!(
+        !stuck(600)
+            .await
+            .expect("stuck")
+            .contains(&(community, channel)),
+        "a delete still announcing is left alone"
+    );
+    assert!(stuck(0)
+        .await
+        .expect("stuck")
+        .contains(&(community, channel)));
+
     db.hard_delete_channel_events(community, channel)
         .await
         .expect("hard delete");

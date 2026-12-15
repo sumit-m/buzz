@@ -64,6 +64,8 @@ mod load_fence;
 mod members_only;
 /// LOCAL DIVERGENCE: reclaim the storage of uploads nothing uses any more.
 pub mod media_gc;
+/// LOCAL DIVERGENCE: finishes channel deletes whose purge failed.
+pub mod channel_purge;
 mod membership_cache;
 /// Inter-relay mesh startup wiring (`BUZZ_MESH` seam).
 pub mod mesh_boot;

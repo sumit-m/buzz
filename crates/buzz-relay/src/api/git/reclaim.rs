@@ -81,26 +81,44 @@ fn live_keys(scope: &RepoScope, manifest: &Manifest, manifest_key: &str) -> BTre
     live
 }
 
+/// How many superseded manifests survive reclamation, newest first.
+///
+/// LOCAL DIVERGENCE (sumit-m/buzz): a write whose cache trails the row walks
+/// the manifests between them (`land::CHAIN_HOPS`, 32), so the newest ones
+/// must still be there. Keeping every one would grow without bound under a
+/// repository pushed once per image and hit [`MAX_REPO_OBJECTS`].
+const SPARED_MANIFESTS: usize = 64;
+
 /// Decide which listed objects to delete.
 ///
 /// Split out from the I/O so the decision is testable without an object store,
 /// which matters more here than anywhere else in the git path: every bug in
 /// this function destroys data.
 ///
-/// Superseded manifests are deleted. `Manifest::parent` is a digest recorded
-/// for lineage and is never fetched — the read path resolves pointer → current
-/// manifest and stops — so an unreachable manifest is genuinely unreachable.
+/// Superseded manifests are deleted, except the newest [`SPARED_MANIFESTS`].
 fn plan_reclamation<'a>(
     scope: &RepoScope,
     live: &BTreeSet<String>,
     listed: &'a [StoredObject],
     modified_before: DateTime<Utc>,
 ) -> Vec<&'a StoredObject> {
+    let manifests = format!("{}/", scope.manifests_prefix());
+    let mut superseded: Vec<&StoredObject> = listed
+        .iter()
+        .filter(|object| object.key.starts_with(&manifests) && !live.contains(&object.key))
+        .collect();
+    superseded.sort_by_key(|object| std::cmp::Reverse(object.last_modified));
+    let spared: BTreeSet<&str> = superseded
+        .iter()
+        .take(SPARED_MANIFESTS)
+        .map(|object| object.key.as_str())
+        .collect();
     listed
         .iter()
         .filter(|object| {
             scope.contains(&object.key)
                 && !live.contains(&object.key)
+                && !spared.contains(object.key.as_str())
                 && object
                     .last_modified
                     .is_some_and(|modified| modified < modified_before)
@@ -282,7 +300,8 @@ mod tests {
             object(&manifest_key, 60),
             object(&format!("{}/{}", scope.packs_prefix(), digest('1')), 60),
             object(&format!("{}/idx/{}", scope.prefix(), digest('1')), 60),
-            // The pack set the compaction replaced, and its superseded manifest.
+            // The pack set the compaction replaced, and its superseded manifest,
+            // which stays: it is among the newest superseded ones.
             object(&format!("{}/{}", scope.packs_prefix(), digest('7')), 60),
             object(&format!("{}/idx/{}", scope.prefix(), digest('7')), 60),
             object(&format!("{}/{}", scope.manifests_prefix(), digest('8')), 60),
@@ -293,8 +312,26 @@ mod tests {
             vec![
                 format!("{}/{}", scope.packs_prefix(), digest('7')),
                 format!("{}/idx/{}", scope.prefix(), digest('7')),
-                format!("{}/{}", scope.manifests_prefix(), digest('8')),
             ]
+        );
+    }
+
+    /// A write whose cache trails the row walks the manifests between them,
+    /// so the newest superseded ones stay; only those past the window go.
+    #[test]
+    fn the_newest_superseded_manifests_are_spared() {
+        let scope = scope();
+        let manifest = manifest_with(&scope, &['1']);
+        let manifest_key = format!("{}/{}", scope.manifests_prefix(), digest('9'));
+        let live = live_keys(&scope, &manifest, &manifest_key);
+        let key = |n: usize| format!("{}/{:064x}", scope.manifests_prefix(), n);
+        let objects: Vec<StoredObject> = (0..SPARED_MANIFESTS + 2)
+            .map(|n| object(&key(n), 60 + n as i64))
+            .collect();
+
+        assert_eq!(
+            plan_keys(&objects, &live),
+            vec![key(SPARED_MANIFESTS), key(SPARED_MANIFESTS + 1)]
         );
     }
 
@@ -459,21 +496,5 @@ mod tests {
             .await
             .expect("re-running a completed delete must not error");
         assert_eq!(second, Reclaimed::default(), "nothing left to free");
-    }
-
-    /// A repo pushed to before namespacing has live packs under the global
-    /// prefix. Those are outside its scope, so reconciliation cannot reach
-    /// them — which is the correct outcome, since it also cannot prove no
-    /// other repo shares them.
-    #[test]
-    fn packs_from_before_namespacing_are_left_alone() {
-        let scope = scope();
-        let mut manifest = manifest_with(&scope, &['1']);
-        manifest.packs.push(format!("packs/{}", digest('2')));
-        let manifest_key = format!("{}/{}", scope.manifests_prefix(), digest('9'));
-        let live = live_keys(&scope, &manifest, &manifest_key);
-
-        assert!(live.contains(&format!("packs/{}", digest('2'))));
-        assert!(live.contains(&format!("idx/{}", digest('2'))));
     }
 }

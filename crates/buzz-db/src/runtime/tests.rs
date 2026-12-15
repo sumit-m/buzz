@@ -3816,23 +3816,51 @@ async fn cluster_global_replica_floor_probe_waits_for_shared_writer_and_records_
     db.pool.close().await;
 }
 
-/// Deleting a repository must take its patches, issues, pull requests and
-/// statuses with it — they carry an `a` tag to the repo coordinate and
-/// would otherwise be reachable by REQ with nothing in the UI to reach
-/// them from. Scoped to the coordinate *and* the kind list, so a
-/// neighbouring repo's events and an unrelated kind carrying the same tag
-/// both survive.
+/// LOCAL DIVERGENCE: deleting a repository takes its announcement, every
+/// ref state (one stamped ahead of the clock too), its patches, issues and
+/// statuses (only its own, only the claimed kinds) and its grants in one
+/// transaction, and holds the name, marked, until the objects are gone.
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn deleting_a_repo_coordinate_takes_its_satellite_events() {
-    use nostr::{EventBuilder, Keys, Kind, Tag};
+async fn deleting_a_repo_marks_its_name_until_its_objects_are_gone() {
+    use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
 
     let db = setup_db().await;
     let community = CommunityId::from_uuid(make_community(&db.pool).await);
     let keys = Keys::generate();
-    let owner = hex::encode(keys.public_key().to_bytes());
+    let relay = Keys::generate();
+    let owner = keys.public_key().to_hex();
+    let relay_bytes = relay.public_key().to_bytes();
+    let now = Timestamp::now().as_secs();
     let doomed = format!("30617:{owner}:doomed");
     let spared = format!("30617:{owner}:spared");
+
+    let ref_state = |at: u64| {
+        EventBuilder::new(Kind::Custom(30618), "")
+            .tag(Tag::parse(["d", "doomed"]).expect("d tag"))
+            .custom_created_at(Timestamp::from(at))
+            .sign_with_keys(&relay)
+            .map_err(|e| e.to_string())
+    };
+    let announce = |at: u64| {
+        EventBuilder::new(Kind::Custom(30617), "")
+            .tag(Tag::parse(["d", "doomed"]).expect("d tag"))
+            .custom_created_at(Timestamp::from(at))
+            .sign_with_keys(&keys)
+            .expect("sign announcement")
+    };
+    let announced = db
+        .store_git_repo_announcement(community, &announce(now), "doomed", None, 10, ref_state)
+        .await
+        .expect("announce");
+    assert!(announced.reserved);
+    // A land stamps its ref state ahead of the clock.
+    db.insert_event(
+        crate::Scope::Home(community),
+        &ref_state(now + 3600).unwrap(),
+    )
+    .await
+    .expect("insert future ref state");
 
     let event = |kind: u32, coordinate: &str, content: &str| {
         EventBuilder::new(Kind::Custom(kind as u16), content)
@@ -3840,7 +3868,6 @@ async fn deleting_a_repo_coordinate_takes_its_satellite_events() {
             .sign_with_keys(&keys)
             .expect("sign satellite")
     };
-
     let satellites = [
         (buzz_core::kind::KIND_GIT_ISSUE, doomed.as_str(), "issue"),
         (buzz_core::kind::KIND_GIT_PATCH, doomed.as_str(), "patch"),
@@ -3855,16 +3882,24 @@ async fn deleting_a_repo_coordinate_takes_its_satellite_events() {
         (1, doomed.as_str(), "a plain note mentioning the repo"),
     ];
     for (kind, coordinate, content) in satellites {
-        assert!(
-            db.insert_event(
-                crate::Scope::Home(community),
-                &event(kind, coordinate, content)
-            )
-            .await
-            .expect("insert satellite")
-            .1
-        );
+        db.insert_event(
+            crate::Scope::Home(community),
+            &event(kind, coordinate, content),
+        )
+        .await
+        .expect("insert satellite");
     }
+    sqlx::query(
+        "INSERT INTO git_grants (community_id, grant_event_id, owner_pubkey, agent_pubkey, \
+         repo_owner, repo_id, level, created_at) VALUES ($1, 'g', $2, $3, $4, 'doomed', 'push', now())",
+    )
+    .bind(community.as_uuid())
+    .bind(keys.public_key().to_bytes().to_vec())
+    .bind(vec![9_u8; 32])
+    .bind(&owner)
+    .execute(&db.pool)
+    .await
+    .expect("insert grant");
 
     let kinds: Vec<i32> = [
         buzz_core::kind::KIND_GIT_PATCH,
@@ -3874,12 +3909,19 @@ async fn deleting_a_repo_coordinate_takes_its_satellite_events() {
     .iter()
     .map(|kind| *kind as i32)
     .collect();
+    let begin = |at: u64| {
+        db.begin_repo_delete(community, &owner, "doomed", at as i64, &relay_bytes, &kinds)
+    };
 
-    let deleted = db
-        .soft_delete_events_referencing_coordinate(community, &doomed, &kinds)
-        .await
-        .expect("cascade delete");
-    assert_eq!(deleted, 3, "issue, patch and status for the deleted repo");
+    assert_eq!(
+        begin(now - 60).await.expect("stale tombstone"),
+        crate::git_repo::RepoDeleteStart::Nothing,
+        "a tombstone older than the announcement destroys nothing"
+    );
+    assert_eq!(
+        begin(now + 10).await.expect("delete"),
+        crate::git_repo::RepoDeleteStart::Marked
+    );
 
     let survivors: Vec<String> = sqlx::query_scalar(
         "SELECT content FROM events \
@@ -3892,16 +3934,64 @@ async fn deleting_a_repo_coordinate_takes_its_satellite_events() {
     assert_eq!(
         survivors,
         vec!["a plain note mentioning the repo", "other"],
-        "only the other repo's events and unclaimed kinds survive"
+        "the announcement, both ref states and the satellites are gone"
+    );
+    let revoked: bool =
+        sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM git_grants WHERE community_id = $1")
+            .bind(community.as_uuid())
+            .fetch_one(&db.pool)
+            .await
+            .expect("read grant");
+    assert!(revoked, "the repository's grants are revoked");
+
+    let refused = db
+        .store_git_repo_announcement(
+            community,
+            &announce(now + 20),
+            "doomed",
+            None,
+            10,
+            ref_state,
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(crate::DbError::GitAnnouncementRejected(ref reason))
+            if reason.contains("being deleted")),
+        "a marked name takes no announcement: {refused:?}"
+    );
+    let stuck = db
+        .stuck_repo_deletes(std::time::Duration::ZERO)
+        .await
+        .expect("stuck deletes");
+    assert!(stuck.contains(&(community, owner.clone(), "doomed".to_owned())));
+    assert_eq!(
+        begin(now + 10).await.expect("re-issued tombstone"),
+        crate::git_repo::RepoDeleteStart::Marked,
+        "a re-issued tombstone resumes the marked delete"
     );
 
     assert_eq!(
-        db.soft_delete_events_referencing_coordinate(community, &doomed, &kinds)
+        db.finish_repo_delete(community, &owner, "doomed")
             .await
-            .expect("re-run"),
-        0,
-        "re-issuing the deletion must be a no-op"
+            .expect("finish"),
+        1
     );
+    assert_eq!(
+        begin(now + 10).await.expect("after finish"),
+        crate::git_repo::RepoDeleteStart::Nothing
+    );
+    let again = db
+        .store_git_repo_announcement(
+            community,
+            &announce(now + 30),
+            "doomed",
+            None,
+            10,
+            ref_state,
+        )
+        .await
+        .expect("re-create");
+    assert!(again.reserved, "the name is free once the delete finishes");
 }
 
 /// LOCAL DIVERGENCE: hard-deleting a channel takes its members and read

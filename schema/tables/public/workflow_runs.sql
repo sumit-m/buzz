@@ -26,3 +26,6 @@ CREATE TABLE workflow_runs (
 
 CREATE INDEX idx_workflow_runs_workflow ON workflow_runs (community_id, workflow_id);
 CREATE INDEX idx_workflow_runs_status ON workflow_runs (community_id, status);
+-- LOCAL DIVERGENCE (sumit-m/buzz): a message purge forgets the trigger text of
+-- runs it fired; see migrations/20261215193647_purge_lookup_indexes.sql.
+CREATE INDEX idx_workflow_runs_trigger_event ON workflow_runs (community_id, trigger_event_id);

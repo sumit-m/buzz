@@ -642,6 +642,31 @@ impl GitStore {
         }
     }
 
+    /// LOCAL DIVERGENCE: delete many objects with `DeleteObjects` (the client
+    /// sends 1000 keys per request), for reclamation. A key already gone is
+    /// success; any other per-key error fails the call, as `delete_object` does.
+    pub async fn delete_objects(&self, keys: &[String]) -> Result<(), StoreError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<_> = keys
+            .iter()
+            .map(|key| s3::serde_types::ObjectIdentifier::new(key.as_str()))
+            .collect();
+        let result = self
+            .bucket
+            .delete_objects(ids)
+            .await
+            .map_err(StoreError::Backend)?;
+        match result.errors.into_iter().find(|e| e.code != "NoSuchKey") {
+            None => Ok(()),
+            Some(e) => Err(StoreError::Backend(S3Error::HttpFailWithBody(
+                500,
+                format!("deleting {}: {} {}", e.key, e.code, e.message),
+            ))),
+        }
+    }
+
     /// Write the pointer under a precondition (§Push step 7 — the CAS).
     ///
     /// Returns `CasOutcome::LostRace` on 412 (the standard losing outcome).

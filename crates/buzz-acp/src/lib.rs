@@ -3053,6 +3053,9 @@ async fn run_harness(
     }
 
     let pubkey_hex = config.keys.public_key().to_hex();
+    let own_name = std::env::var("BUZZ_ACP_DISPLAY_NAME")
+        .ok()
+        .filter(|name| !name.trim().is_empty());
 
     // Parse BUZZ_AUTH_TAG into a nostr::Tag for NIP-OA relay membership delegation.
     let relay_auth_tag: Option<nostr::Tag> = std::env::var("BUZZ_AUTH_TAG")
@@ -3785,6 +3788,7 @@ async fn run_harness(
                                 kind_u32,
                                 "!shutdown",
                                 &pubkey_hex,
+                                own_name.as_deref(),
                             );
                             if is_shutdown {
                                 let owner = owner_cache.get();
@@ -3816,6 +3820,7 @@ async fn run_harness(
                                 kind_u32,
                                 "!cancel",
                                 &pubkey_hex,
+                                own_name.as_deref(),
                             );
                             if is_cancel {
                                 let from_owner = owner_cache.get().is_some_and(|owner| {
@@ -3869,6 +3874,7 @@ async fn run_harness(
                                 kind_u32,
                                 "!rotate",
                                 &pubkey_hex,
+                                own_name.as_deref(),
                             );
                             if is_rotate {
                                 let from_owner = owner_cache.get().is_some_and(|owner| {
@@ -4635,21 +4641,34 @@ fn is_owner_control_command(
     kind_u32: u32,
     command: &str,
     agent_pubkey_hex: &str,
+    own_name: Option<&str>,
 ) -> bool {
     kind_u32 == KIND_STREAM_MESSAGE
-        && without_leading_mentions(&event.content) == command
+        && without_leading_mentions(&event.content, own_name) == command
         && event_mentions_agent(event, agent_pubkey_hex)
 }
 
 /// The message text after any leading `@name` or `nostr:` mentions: clients
 /// write the agent's mention into the text (`@opus !rotate`), and the `p`
-/// tag, checked separately, is what names the agent.
-fn without_leading_mentions(content: &str) -> String {
-    content
-        .split_whitespace()
-        .skip_while(|word| word.starts_with('@') || word.starts_with("nostr:"))
-        .collect::<Vec<_>>()
-        .join(" ")
+/// tag, checked separately, is what names the agent. Only the agent's own
+/// name may run to several words (`@Dawn Smith !rotate`); any other mention
+/// ends at its first space, so `@opus please !rotate` stays a message.
+fn without_leading_mentions(content: &str, own_name: Option<&str>) -> String {
+    let own: Vec<&str> = own_name.map_or_else(Vec::new, |name| name.split_whitespace().collect());
+    let all: Vec<&str> = content.split_whitespace().collect();
+    let mut words = all.as_slice();
+    loop {
+        let names_self = !own.is_empty()
+            && words.len() >= own.len()
+            && words[0].strip_prefix('@') == Some(own[0])
+            && words[1..own.len()] == own[1..];
+        words = match words.first() {
+            Some(_) if names_self => &words[own.len()..],
+            Some(word) if word.starts_with('@') || word.starts_with("nostr:") => &words[1..],
+            _ => break,
+        };
+    }
+    words.join(" ")
 }
 
 // ── signal_in_flight_task ─────────────────────────────────────────────────────
@@ -6888,48 +6907,64 @@ mod owner_control_command_tests {
     #[test]
     fn owner_control_command_requires_kind_content_and_agent_mention() {
         let agent = "ab".repeat(32);
+        let is_rotate = |kind: u32, content: &str, mention: Option<&str>, name: Option<&str>| {
+            let event = make_event(kind, content, mention);
+            is_owner_control_command(&event, kind, "!rotate", &agent, name)
+        };
 
-        let event = make_event(KIND_STREAM_MESSAGE, " !rotate ", Some(&agent));
-        assert!(is_owner_control_command(
-            &event,
+        assert!(is_rotate(
             KIND_STREAM_MESSAGE,
-            "!rotate",
-            &agent
+            " !rotate ",
+            Some(&agent),
+            None
         ));
-
         // As a client writes it, with the agent's mention in the text.
-        let mentioned = make_event(KIND_STREAM_MESSAGE, "@opus  !rotate", Some(&agent));
-        assert!(is_owner_control_command(
-            &mentioned,
+        assert!(is_rotate(
             KIND_STREAM_MESSAGE,
-            "!rotate",
-            &agent
+            "@opus  !rotate",
+            Some(&agent),
+            None
         ));
-        let worded = make_event(KIND_STREAM_MESSAGE, "@opus please !rotate", Some(&agent));
-        assert!(!is_owner_control_command(
-            &worded,
+        assert!(!is_rotate(
             KIND_STREAM_MESSAGE,
-            "!rotate",
-            &agent
+            "@opus please !rotate",
+            Some(&agent),
+            None
         ));
-
-        let wrong_kind = make_event(1, "!rotate", Some(&agent));
-        assert!(!is_owner_control_command(&wrong_kind, 1, "!rotate", &agent));
-
-        let wrong_content = make_event(KIND_STREAM_MESSAGE, "!cancel", Some(&agent));
-        assert!(!is_owner_control_command(
-            &wrong_content,
+        assert!(!is_rotate(1, "!rotate", Some(&agent), None));
+        assert!(!is_rotate(
             KIND_STREAM_MESSAGE,
-            "!rotate",
-            &agent
+            "!cancel",
+            Some(&agent),
+            None
         ));
+        assert!(!is_rotate(KIND_STREAM_MESSAGE, "!rotate", None, None));
 
-        let no_mention = make_event(KIND_STREAM_MESSAGE, "!rotate", None);
-        assert!(!is_owner_control_command(
-            &no_mention,
+        // An agent whose name has a space, mentioned with others.
+        let dawn = Some("Dawn Smith");
+        assert!(is_rotate(
             KIND_STREAM_MESSAGE,
-            "!rotate",
-            &agent
+            "@Dawn Smith !rotate",
+            Some(&agent),
+            dawn
+        ));
+        assert!(is_rotate(
+            KIND_STREAM_MESSAGE,
+            "@opus @Dawn  Smith !rotate",
+            Some(&agent),
+            dawn
+        ));
+        assert!(!is_rotate(
+            KIND_STREAM_MESSAGE,
+            "@Dawn Smithers !rotate",
+            Some(&agent),
+            dawn
+        ));
+        assert!(!is_rotate(
+            KIND_STREAM_MESSAGE,
+            "@Bob Smith !rotate",
+            Some(&agent),
+            dawn
         ));
     }
 

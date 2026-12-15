@@ -1858,6 +1858,26 @@ pub use super::event_deletion::{
     soft_delete_by_coordinate, soft_delete_event_and_update_thread, DeletionTarget,
 };
 
+/// LOCAL DIVERGENCE: lock the reaction rows on `ids` before deleting those
+/// events, the order reaction writers and user-deletion batches use. A writer
+/// re-adding a removed reaction holds its row while it waits for the message;
+/// a purge holding the message first would then wait for that row, a deadlock.
+async fn lock_reactions_on(
+    conn: &mut sqlx::PgConnection,
+    community_id: CommunityId,
+    ids: &[Vec<u8>],
+) -> Result<()> {
+    sqlx::query(
+        "SELECT 1 FROM reactions WHERE community_id = $1 AND event_id = ANY($2) \
+         ORDER BY event_id, pubkey, emoji FOR UPDATE",
+    )
+    .bind(community_id.as_uuid())
+    .bind(ids)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// Physically delete a soft-deleted event, everything it anchors, and every
 /// row that references any of them.
 ///
@@ -1895,6 +1915,7 @@ pub async fn purge_deleted_event(
         super::media_gc::media_hashes_of_events(&mut tx, community_id, &[event_id.to_vec()])
             .await?;
 
+    lock_reactions_on(&mut tx, community_id, &[event_id.to_vec()]).await?;
     let target: Option<Option<uuid::Uuid>> = sqlx::query_scalar(
         "DELETE FROM events WHERE community_id = $1 AND id = $2 RETURNING channel_id",
     )
@@ -1908,25 +1929,58 @@ pub async fn purge_deleted_event(
         return Ok(PurgedEvents::default());
     };
 
-    // Walk the reply tree. `thread_metadata` still holds the target's row — only
-    // the `events` row is gone — so the walk seeds from the target itself.
-    // `UNION` rather than `UNION ALL` so a malformed parent cycle terminates.
-    let thread: Vec<Vec<u8>> = sqlx::query_scalar(
-        "WITH RECURSIVE tree AS ( \
-             SELECT $2::bytea AS event_id \
-             UNION \
-             SELECT t.event_id FROM thread_metadata t \
-               JOIN tree ON t.parent_event_id = tree.event_id \
-              WHERE t.community_id = $1 \
-         ) SELECT event_id FROM tree",
-    )
-    .bind(community_id.as_uuid())
-    .bind(event_id)
-    .fetch_all(&mut *tx)
-    .await?;
+    // Walk the reply tree a level at a time, deleting each level before reading
+    // the next. A reply writer locks its parent `FOR KEY SHARE` before writing
+    // its thread row, so a delete waits for a reply already in flight and the
+    // next read sees it, while a later reply finds its parent gone. Reading the
+    // whole tree first and deleting it after would strand such a reply.
+    // `thread_metadata` keeps the destroyed rows' entries until the end, so the
+    // walk can go through them; excluding what is already destroyed ends a
+    // malformed parent cycle.
+    let mut thread: Vec<Vec<u8>> = vec![event_id.to_vec()];
+    let mut level: Vec<Vec<u8>> = thread.clone();
+    // Live descendants only: the target's own count went with its soft delete,
+    // and so did that of any reply soft-deleted before.
+    let mut descendants_removed: i64 = 0;
+    loop {
+        level = sqlx::query_scalar(
+            "SELECT event_id FROM thread_metadata \
+              WHERE community_id = $1 AND parent_event_id = ANY($2) \
+                AND NOT (event_id = ANY($3))",
+        )
+        .bind(community_id.as_uuid())
+        .bind(&level)
+        .bind(&thread)
+        .fetch_all(&mut *tx)
+        .await?;
+        if level.is_empty() {
+            break;
+        }
+        media.extend(super::media_gc::media_hashes_of_events(&mut tx, community_id, &level).await?);
+        lock_reactions_on(&mut tx, community_id, &level).await?;
+        let live_in_root: i64 = sqlx::query_scalar(
+            "WITH gone AS ( \
+                 DELETE FROM events WHERE community_id = $1 AND id = ANY($2) \
+                 RETURNING id, deleted_at \
+             ) SELECT count(*) FROM gone \
+                 JOIN thread_metadata t ON t.community_id = $1 AND t.event_id = gone.id \
+                WHERE gone.deleted_at IS NULL AND t.root_event_id IS NOT DISTINCT FROM $3",
+        )
+        .bind(community_id.as_uuid())
+        .bind(&level)
+        .bind(root_event_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if root_event_id.is_some() {
+            descendants_removed += live_in_root;
+        }
+        thread.extend(level.iter().cloned());
+    }
 
     // Reaction events are kind:7 rows in `events`; purging the `reactions`
-    // aggregate alone would leave them behind pointing at a dead id.
+    // aggregate alone would leave them behind pointing at a dead id. A reaction
+    // writer locks its target as a reply writer does, so with the thread gone
+    // none can still arrive.
     let reaction_events: Vec<Vec<u8>> = sqlx::query_scalar(
         "SELECT reaction_event_id FROM reactions \
           WHERE community_id = $1 AND event_id = ANY($2) \
@@ -1936,37 +1990,20 @@ pub async fn purge_deleted_event(
     .bind(&thread)
     .fetch_all(&mut *tx)
     .await?;
-
-    let mut doomed = thread.clone();
-    doomed.extend(reaction_events);
-    media.extend(super::media_gc::media_hashes_of_events(&mut tx, community_id, &doomed).await?);
+    media.extend(
+        super::media_gc::media_hashes_of_events(&mut tx, community_id, &reaction_events).await?,
+    );
     media.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
     media.dedup_by(|later, kept| later.0 == kept.0);
 
-    // Live descendants only: the target's own count went with its soft delete,
-    // and so did that of any reply soft-deleted before.
-    let descendants_removed: i64 = match root_event_id {
-        Some(root_id) => {
-            sqlx::query_scalar(
-                "SELECT count(*) FROM thread_metadata t \
-                   JOIN events e ON e.community_id = t.community_id AND e.id = t.event_id \
-                  WHERE t.community_id = $1 AND t.event_id = ANY($2) \
-                    AND t.root_event_id = $3 AND e.deleted_at IS NULL",
-            )
-            .bind(community_id.as_uuid())
-            .bind(&thread)
-            .bind(root_id)
-            .fetch_one(&mut *tx)
-            .await?
-        }
-        None => 0,
-    };
-
     sqlx::query("DELETE FROM events WHERE community_id = $1 AND id = ANY($2)")
         .bind(community_id.as_uuid())
-        .bind(&doomed)
+        .bind(&reaction_events)
         .execute(&mut *tx)
         .await?;
+
+    let mut doomed = thread;
+    doomed.extend(reaction_events);
 
     if let (Some(root_id), true) = (root_event_id, descendants_removed > 0) {
         sqlx::query(
@@ -2062,9 +2099,10 @@ pub struct PurgedEvents {
 /// channel's workflows go with their runs, approvals and scheduled fires, as
 /// a workflow deletion takes them; left behind they would fire into nothing.
 ///
-/// The events go first and their dependents after, by the ids the delete
-/// returned: a reaction writer locks its message before its `reactions`
-/// row, so the other order could deadlock with one.
+/// The reaction rows are locked first, as reaction writers lock theirs before
+/// the message. The events go next, a pass at a time until one finds none, so
+/// a reply whose writer held its parent when the first pass reached it goes
+/// too. Their dependents follow, by the ids the deletes returned.
 ///
 /// Most rows are reached through `events.channel_id`. Member-added
 /// notifications are the exception: they are stored globally with no
@@ -2083,13 +2121,30 @@ pub async fn hard_delete_channel_events(
     )
     .await?;
 
-    let mut doomed: Vec<Vec<u8>> = sqlx::query_scalar(
-        "DELETE FROM events WHERE community_id = $1 AND channel_id = $2 RETURNING id",
+    sqlx::query(
+        "SELECT 1 FROM reactions r \
+           JOIN events e ON e.community_id = r.community_id AND e.id = r.event_id \
+          WHERE r.community_id = $1 AND e.channel_id = $2 \
+          ORDER BY r.event_id, r.pubkey, r.emoji FOR UPDATE OF r",
     )
     .bind(community_id.as_uuid())
     .bind(channel_id)
-    .fetch_all(tx.conn())
+    .execute(tx.conn())
     .await?;
+    let mut doomed: Vec<Vec<u8>> = Vec::new();
+    loop {
+        let pass: Vec<Vec<u8>> = sqlx::query_scalar(
+            "DELETE FROM events WHERE community_id = $1 AND channel_id = $2 RETURNING id",
+        )
+        .bind(community_id.as_uuid())
+        .bind(channel_id)
+        .fetch_all(tx.conn())
+        .await?;
+        if pass.is_empty() {
+            break;
+        }
+        doomed.extend(pass);
+    }
     let events = doomed.len() as u64;
 
     // "You were added to #channel" notifications are stored globally
@@ -2194,22 +2249,43 @@ pub async fn clear_channel_events(
     .fetch_all(&mut *tx)
     .await?;
 
-    let reaction_events: Vec<Vec<u8>> = sqlx::query_scalar(
-        "SELECT reaction_event_id FROM reactions \
-          WHERE community_id = $1 AND event_id = ANY($2) \
-            AND reaction_event_id IS NOT NULL AND NOT (reaction_event_id = ANY($2))",
-    )
-    .bind(community_id.as_uuid())
-    .bind(&doomed)
-    .fetch_all(&mut *tx)
-    .await?;
-    doomed.extend(reaction_events);
-    let media = super::media_gc::media_hashes_of_events(&mut tx, community_id, &doomed).await?;
+    // Delete what was found, then what names it, until nothing does. A reply or
+    // reaction writer locks the message it names `FOR KEY SHARE`, so a delete
+    // waits for one already in flight and the next read sees it, while a later
+    // one finds its message gone. Deleting only the first read would strand
+    // those. Replies count when they are of a cleared kind; reactions always,
+    // as one stored outside the channel would otherwise outlive its message.
+    let mut media = Vec::new();
+    let mut found = doomed.clone();
+    while !found.is_empty() {
+        media.extend(super::media_gc::media_hashes_of_events(&mut tx, community_id, &found).await?);
+        lock_reactions_on(&mut tx, community_id, &found).await?;
+        sqlx::query("DELETE FROM events WHERE community_id = $1 AND id = ANY($2)")
+            .bind(community_id.as_uuid())
+            .bind(&found)
+            .execute(&mut *tx)
+            .await?;
+        // Only rows still standing: what this transaction deleted is gone.
+        found = sqlx::query_scalar(
+            "SELECT t.event_id FROM thread_metadata t \
+               JOIN events e ON e.community_id = t.community_id AND e.id = t.event_id \
+              WHERE t.community_id = $1 AND t.parent_event_id = ANY($2) AND e.kind = ANY($3) \
+             UNION \
+             SELECT r.reaction_event_id FROM reactions r \
+               JOIN events e ON e.community_id = r.community_id AND e.id = r.reaction_event_id \
+              WHERE r.community_id = $1 AND r.event_id = ANY($2)",
+        )
+        .bind(community_id.as_uuid())
+        .bind(&found)
+        .bind(&kinds)
+        .fetch_all(&mut *tx)
+        .await?;
+        doomed.extend(found.iter().cloned());
+    }
+    media.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+    media.dedup_by(|later, kept| later.0 == kept.0);
 
-    // Events first: a reaction writer locks its message before its
-    // `reactions` row, so deleting dependents first could deadlock with one.
     for statement in [
-        "DELETE FROM events WHERE community_id = $1 AND id = ANY($2)",
         "DELETE FROM event_mentions WHERE community_id = $1 AND event_id = ANY($2)",
         "DELETE FROM reactions WHERE community_id = $1 \
          AND (event_id = ANY($2) OR reaction_event_id = ANY($2))",

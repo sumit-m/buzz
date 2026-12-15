@@ -52,10 +52,7 @@ pub async fn cmd_open_pr(
         })
     });
     if let Some(dir) = checkout.as_deref() {
-        crate::commands::pr_guardrails::verdict(
-            crate::commands::pr_guardrails::tip_reachability(dir, commit),
-            commit,
-        )?;
+        crate::commands::pr_guardrails::check_tip(dir, commit, repo_owner, repo_id)?;
     }
 
     let repo = GitRepoCoord {
@@ -108,6 +105,9 @@ pub async fn cmd_update_pr(
     validate_hex64(pr)?;
     validate_hex64(pr_author)?;
     let content = read_optional_body(body, body_file)?;
+    if let Ok(dir) = std::env::current_dir() {
+        crate::commands::pr_guardrails::check_tip(&dir, commit, repo_owner, repo_id)?;
+    }
 
     let repo = GitRepoCoord {
         owner: repo_owner.to_string(),

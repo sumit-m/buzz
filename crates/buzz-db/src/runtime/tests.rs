@@ -4123,11 +4123,39 @@ async fn hard_deleting_a_channel_leaves_no_members_or_read_frontiers() {
         .await
         .expect("hard delete");
 
+    // The row stays, emptied, so the id can never be created again.
+    let (name, description, deleted): (String, Option<String>, bool) = sqlx::query_as(
+        "SELECT name, description, deleted_at IS NOT NULL FROM channels \
+          WHERE community_id = $1 AND id = $2",
+    )
+    .bind(community.as_uuid())
+    .bind(channel)
+    .fetch_one(&db.pool)
+    .await
+    .expect("tombstone");
+    assert_eq!((name.as_str(), description, deleted), ("", None, true));
+    assert!(
+        !stuck(0)
+            .await
+            .expect("stuck")
+            .contains(&(community, channel)),
+        "a finished purge is not taken again"
+    );
+    let (_, created) = db
+        .create_channel_with_id(
+            crate::Scope::Channel(community, channel),
+            "doomed again",
+            ChannelType::Stream,
+            ChannelVisibility::Open,
+            None,
+            &[9_u8; 32],
+            None,
+        )
+        .await
+        .expect("re-create attempt");
+    assert!(!created, "a deleted channel's id cannot be created again");
+
     for (table, count) in [
-        (
-            "channels",
-            "SELECT count(*) FROM channels WHERE community_id = $1 AND id = $2",
-        ),
         (
             "channel_members",
             "SELECT count(*) FROM channel_members WHERE community_id = $1 AND channel_id = $2",

@@ -2962,14 +2962,14 @@ pub async fn run_prompt_task(
             // A confirmed DM never receives a canvas section; an undeterminable
             // channel type fails closed as a DM for the same reason.
             if needs_canvas && !is_dm {
-                if let Some(section) =
+                if let Ok(Some(section)) =
                     fetch_canvas_section(cid, &ctx.rest_client, CanvasRender::Birth).await
                 {
                     pending_canvas = Some((scope.clone(), section));
                 }
             }
             if needs_facts && !is_dm {
-                if let Some(section) = crate::facts_fetch::fetch_facts_section(
+                if let Ok(Some(section)) = crate::facts_fetch::fetch_facts_section(
                     cid,
                     &ctx.rest_client,
                     crate::facts_fetch::FactsRender::Birth,
@@ -3049,6 +3049,8 @@ pub async fn run_prompt_task(
     //
     // The flag is *read*, not taken: it is cleared by `mark_refresh_delivered`
     // once the turn carrying it succeeds, so a failed turn re-delivers.
+    //
+    // The DM gate repeats the birth path's, as the canvas one below does.
     let mut facts_refresh: Option<String> = None;
     let mut facts_refresh_taken = false;
     if let PromptSource::Channel(scope) = &source {
@@ -3057,14 +3059,22 @@ pub async fn run_prompt_task(
                 .state
                 .facts_fetched_at
                 .insert(scope.clone(), Instant::now());
-            facts_refresh = crate::facts_fetch::fetch_facts_section(
+            let (is_dm, _, _) =
+                resolve_new_session_channel_context(resolved_channel_info.as_ref()).await;
+            if is_dm {
+                facts_refresh_taken = true;
+            } else if let Ok(section) = crate::facts_fetch::fetch_facts_section(
                 scope.channel_id(),
                 &ctx.rest_client,
                 crate::facts_fetch::FactsRender::Refresh,
             )
-            .await;
-            // A failed fetch leaves the flag set for the next turn to retry.
-            facts_refresh_taken = facts_refresh.is_some();
+            .await
+            {
+                // Only an unreachable relay leaves the flag set for the next
+                // turn: an answer it cannot use would be the same next time.
+                facts_refresh = section;
+                facts_refresh_taken = true;
+            }
         }
     }
 
@@ -3089,14 +3099,12 @@ pub async fn run_prompt_task(
                 // Nothing to deliver here, and nothing ever will be — clear it
                 // rather than re-resolving the same DM on every future turn.
                 canvas_refresh_taken = true;
-            } else {
-                canvas_refresh = fetch_canvas_section(
-                    scope.channel_id(),
-                    &ctx.rest_client,
-                    CanvasRender::Refresh,
-                )
-                .await;
-                canvas_refresh_taken = canvas_refresh.is_some();
+            } else if let Ok(section) =
+                fetch_canvas_section(scope.channel_id(), &ctx.rest_client, CanvasRender::Refresh)
+                    .await
+            {
+                canvas_refresh = section;
+                canvas_refresh_taken = true;
             }
         }
     }
@@ -4308,7 +4316,7 @@ async fn fetch_canvas_section(
     channel_id: Uuid,
     rest: &RestClient,
     mode: CanvasRender,
-) -> Option<String> {
+) -> Result<Option<String>, crate::facts_fetch::Unreachable> {
     use nostr::{Alphabet, SingleLetterTag};
 
     let h_tag = SingleLetterTag::lowercase(Alphabet::H);
@@ -4331,7 +4339,7 @@ async fn fetch_canvas_section(
                 channel = %channel_id,
                 "canvas query failed: {e} — emitting no section"
             );
-            return None;
+            return Err(crate::facts_fetch::Unreachable);
         }
         Err(_) => {
             tracing::warn!(
@@ -4340,7 +4348,7 @@ async fn fetch_canvas_section(
                 timeout_ms = CANVAS_FETCH_TIMEOUT.as_millis() as u64,
                 "canvas fetch timed out — emitting no section"
             );
-            return None;
+            return Err(crate::facts_fetch::Unreachable);
         }
     };
 
@@ -4352,11 +4360,15 @@ async fn fetch_canvas_section(
                 channel = %channel_id,
                 "canvas query response is not a JSON array — emitting no section"
             );
-            return None;
+            return Ok(None);
         }
     };
 
-    canvas_section_from_query_response(events, &channel_id.to_string(), mode)
+    Ok(canvas_section_from_query_response(
+        events,
+        &channel_id.to_string(),
+        mode,
+    ))
 }
 
 /// Parse a canvas query response array and render a `<channel-canvas>` section.

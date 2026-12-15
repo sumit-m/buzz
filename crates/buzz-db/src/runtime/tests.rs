@@ -4442,6 +4442,230 @@ async fn purging_a_message_unpins_its_replies() {
     );
 }
 
+/// Wait until the session named `name` waits on a lock backend `blocker` holds.
+async fn wait_blocked_by(pool: &PgPool, name: &str, blocker: i32) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity \
+                 WHERE application_name = $1 AND $2 = ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(name)
+            .bind(blocker)
+            .fetch_one(pool)
+            .await
+            .expect("lock wait");
+            if blocked {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("session {name} never waited on backend {blocker}"));
+}
+
+/// LOCAL DIVERGENCE: a clear takes reaction rows before their messages, as a
+/// reaction writer does. A writer re-adding a removed reaction holds its row
+/// and then locks the message; with the opposite order the two deadlock.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_clear_and_a_reaction_writer_take_locks_in_one_order() {
+    use crate::channel::{ChannelType, ChannelVisibility};
+    use nostr::{EventBuilder, Keys, Kind, Tag};
+
+    let db = setup_db().await;
+    let community = CommunityId::from_uuid(make_community(&db.pool).await);
+    let owner = Keys::generate();
+    let channel = db
+        .create_channel(
+            crate::Scope::Home(community),
+            "reacting",
+            ChannelType::Stream,
+            ChannelVisibility::Open,
+            None,
+            &owner.public_key().to_bytes(),
+            None,
+        )
+        .await
+        .expect("create channel")
+        .id;
+    let h = Tag::parse(["h", &channel.to_string()]).expect("h tag");
+    let message = EventBuilder::new(Kind::Custom(9), "message")
+        .tags(vec![h.clone()])
+        .sign_with_keys(&owner)
+        .expect("sign message");
+    db.insert_event(crate::Scope::Channel(community, channel), &message)
+        .await
+        .expect("insert message");
+    let reaction = EventBuilder::new(Kind::Custom(7), "+")
+        .tags(vec![
+            h,
+            Tag::parse(["e", &message.id.to_hex()]).expect("e tag"),
+        ])
+        .sign_with_keys(&owner)
+        .expect("sign reaction");
+    db.insert_reaction_event_with_thread_metadata(
+        crate::Scope::Channel(community, channel),
+        &reaction,
+        None,
+        message.id.as_bytes(),
+        &owner.public_key().to_bytes(),
+        "+",
+    )
+    .await
+    .expect("react");
+
+    let mut writer = db.pool.begin().await.expect("begin writer");
+    let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *writer)
+        .await
+        .expect("writer pid");
+    sqlx::query("SELECT 1 FROM reactions WHERE community_id = $1 AND event_id = $2 FOR UPDATE")
+        .bind(community.as_uuid())
+        .bind(message.id.as_bytes().as_slice())
+        .execute(&mut *writer)
+        .await
+        .expect("hold the reaction row");
+
+    let name = format!("clear-{}", Uuid::new_v4().simple());
+    let clearing = Db::from_pool(crate::test_support::named_pool(&name).await);
+    let clear = tokio::spawn(async move {
+        clearing
+            .clear_channel_events(community, channel, buzz_core::kind::CLEARED_CHANNEL_KINDS)
+            .await
+    });
+    wait_blocked_by(&db.pool, &name, writer_pid).await;
+
+    let target: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM events WHERE community_id = $1 AND id = $2 FOR KEY SHARE",
+    )
+    .bind(community.as_uuid())
+    .bind(message.id.as_bytes().as_slice())
+    .fetch_optional(&mut *writer)
+    .await
+    .expect("the writer locks its message without a deadlock");
+    assert!(target.is_some(), "the clear has not taken the message yet");
+    writer.commit().await.expect("commit writer");
+
+    let cleared = clear.await.expect("join").expect("clear");
+    assert!(cleared.ids.contains(&message.id.as_bytes().to_vec()));
+}
+
+/// LOCAL DIVERGENCE: a reply deep in a thread that is being written while the
+/// thread is purged goes with it. The writer holds its parent; the purge waits
+/// for it, then must still find the reply rather than leave it orphaned.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_reply_written_during_a_purge_goes_with_its_thread() {
+    use crate::channel::{ChannelType, ChannelVisibility};
+    use nostr::{EventBuilder, Keys, Kind, Tag};
+
+    let db = setup_db().await;
+    let community = CommunityId::from_uuid(make_community(&db.pool).await);
+    let owner = Keys::generate();
+    let channel = db
+        .create_channel(
+            crate::Scope::Home(community),
+            "racing",
+            ChannelType::Stream,
+            ChannelVisibility::Open,
+            None,
+            &owner.public_key().to_bytes(),
+            None,
+        )
+        .await
+        .expect("create channel")
+        .id;
+    let h = Tag::parse(["h", &channel.to_string()]).expect("h tag");
+    let message = |content: &str| {
+        EventBuilder::new(Kind::Custom(9), content)
+            .tags(vec![h.clone()])
+            .sign_with_keys(&owner)
+            .expect("sign message")
+    };
+    fn meta<'a>(
+        channel: Uuid,
+        event: &'a nostr::Event,
+        parent: &'a nostr::Event,
+        root: &'a nostr::Event,
+        depth: i32,
+    ) -> crate::event::ThreadMetadataParams<'a> {
+        let at = |event: &nostr::Event| {
+            chrono::DateTime::from_timestamp(event.created_at.as_secs() as i64, 0).expect("time")
+        };
+        crate::event::ThreadMetadataParams {
+            event_id: event.id.as_bytes(),
+            event_created_at: at(event),
+            channel_id: channel,
+            parent_event_id: Some(parent.id.as_bytes()),
+            parent_event_created_at: Some(at(parent)),
+            root_event_id: Some(root.id.as_bytes()),
+            root_event_created_at: Some(at(root)),
+            depth,
+            broadcast: false,
+        }
+    }
+    let root = message("root");
+    db.insert_event(crate::Scope::Channel(community, channel), &root)
+        .await
+        .expect("insert root");
+    let reply = message("reply");
+    crate::event::insert_event_with_thread_metadata(
+        &db.pool,
+        community,
+        &reply,
+        Some(channel),
+        Some(meta(channel, &reply, &root, &root, 1)),
+    )
+    .await
+    .expect("insert reply");
+
+    let late = message("late reply");
+    let mut write = crate::begin_community_event_write_transaction(
+        &db.pool,
+        crate::WriteScope::channel_or_home(community, Some(channel)),
+        crate::observability::WriterOperation::EventWrite,
+    )
+    .await
+    .expect("begin write");
+    let writer: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(write.conn())
+        .await
+        .expect("writer pid");
+    crate::event::insert_event_with_thread_metadata_in_transaction(
+        &mut write,
+        &late,
+        Some(channel),
+        Some(meta(channel, &late, &reply, &root, 2)),
+    )
+    .await
+    .expect("write late reply");
+
+    let name = format!("purge-{}", Uuid::new_v4().simple());
+    let purging = crate::test_support::named_pool(&name).await;
+    let purge = tokio::spawn({
+        let root = root.id.as_bytes().to_vec();
+        async move { crate::event::purge_deleted_event(&purging, community, &root, None).await }
+    });
+    wait_blocked_by(&db.pool, &name, writer).await;
+    write.commit().await.expect("commit late reply");
+
+    let purged = purge.await.expect("join").expect("purge");
+    assert!(purged.ids.contains(&late.id.as_bytes().to_vec()));
+    let left: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM events WHERE community_id = $1 AND id = ANY($2)")
+            .bind(community.as_uuid())
+            .bind(vec![
+                reply.id.as_bytes().to_vec(),
+                late.id.as_bytes().to_vec(),
+            ])
+            .fetch_one(&db.pool)
+            .await
+            .expect("count");
+    assert_eq!(left, 0, "no reply outlives its thread");
+}
+
 /// LOCAL DIVERGENCE: an upload is unused once no live event, avatar or icon
 /// in its community mentions it, and a clear reports the hashes it removed.
 #[tokio::test]

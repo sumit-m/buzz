@@ -327,9 +327,27 @@ impl GitStore {
     }
 
     /// Write a pack object into `scope`. Returns the content-addressed key.
+    ///
+    /// LOCAL DIVERGENCE: unconditional, not create-only. Reclamation spares only
+    /// recently modified objects, and a create-only write that meets an orphaned
+    /// copy of the same pack (412) keeps that copy's old `LastModified`, so a
+    /// concurrent compaction could delete the pack this push is about to
+    /// publish. Rewriting the same content-addressed bytes refreshes the time
+    /// and changes nothing else.
     pub async fn put_pack(&self, scope: &RepoScope, bytes: &[u8]) -> Result<String, StoreError> {
-        self.put_immutable(&scope.packs_prefix(), bytes, "application/x-git-pack")
+        let key = Self::content_key(&scope.packs_prefix(), bytes);
+        match self
+            .bucket
+            .put_object_with_content_type(&key, bytes, "application/x-git-pack")
             .await
+        {
+            Ok(resp) if (200..300).contains(&resp.status_code()) => Ok(key),
+            Ok(resp) => Err(StoreError::Backend(S3Error::HttpFailWithBody(
+                resp.status_code(),
+                "unexpected status".into(),
+            ))),
+            Err(e) => Err(StoreError::Backend(e)),
+        }
     }
 
     /// Best-effort create-only write of an idx sidecar for `pack_key`.

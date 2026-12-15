@@ -171,28 +171,26 @@ pub struct SessionState {
     /// stale except in the one direction that matters least (a repository bound
     /// mid-session is not announced until the next session). See `repos_probe`.
     pub repos_sections: HashMap<SessionScope, String>,
-    /// Channels whose facts changed since this session last saw them.
+    /// Sessions whose channel's facts changed since they last saw them.
     ///
-    /// Set when a kind:40101 event arrives for a channel with a live session;
-    /// drained on that channel's next turn, which carries the replacement.
-    ///
-    /// Keyed by channel, not scope: a facts change is a channel-level fact.
-    /// Under the default channel policy there is one scope per channel, so
-    /// the drain is exact.
-    pub facts_refresh_pending: HashSet<Uuid>,
-    /// Channels whose canvas changed since this session last saw them.
+    /// Set for every live session of a channel when a kind:40101 event
+    /// arrives; cleared by that session's next successful turn, which carries
+    /// the replacement. Keyed by scope, not channel: under the thread policy
+    /// a channel has a session per thread, and each needs the news.
+    pub facts_refresh_pending: HashSet<SessionScope>,
+    /// Sessions whose channel's canvas changed since they last saw it.
     ///
     /// Same shape as `facts_refresh_pending`, but the turn carries a notice
     /// rather than the content: a canvas is an unbounded document, so the agent
     /// re-reads it with `buzz canvas get` if it decides the change matters.
-    pub canvas_refresh_pending: HashSet<Uuid>,
-    /// When this agent last fetched each channel's facts, at session birth or
-    /// for a mid-session refresh. Compared with the pool's change times when
-    /// the agent comes back from a turn: a change that landed while it was
+    pub canvas_refresh_pending: HashSet<SessionScope>,
+    /// When each session last fetched its channel's facts, at its birth or for
+    /// a mid-session refresh. Compared with the pool's change times when the
+    /// agent comes back from a turn: a change that landed while it was
     /// checked out never reached it.
-    pub facts_fetched_at: HashMap<Uuid, Instant>,
+    pub facts_fetched_at: HashMap<SessionScope, Instant>,
     /// Same as `facts_fetched_at`, for the canvas.
-    pub canvas_fetched_at: HashMap<Uuid, Instant>,
+    pub canvas_fetched_at: HashMap<SessionScope, Instant>,
 }
 
 impl SessionState {
@@ -224,8 +222,10 @@ impl SessionState {
         self.scope_owner_generations.remove(scope);
         self.facts_sections.remove(scope);
         self.repos_sections.remove(scope);
-        self.facts_refresh_pending.remove(&scope.channel_id());
-        self.canvas_refresh_pending.remove(&scope.channel_id());
+        self.facts_refresh_pending.remove(scope);
+        self.canvas_refresh_pending.remove(scope);
+        self.facts_fetched_at.remove(scope);
+        self.canvas_fetched_at.remove(scope);
         self.sessions.remove(scope).is_some()
     }
 
@@ -248,8 +248,6 @@ impl SessionState {
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
-        self.facts_fetched_at.remove(channel_id);
-        self.canvas_fetched_at.remove(channel_id);
         let mut count = 0;
         for scope in scopes {
             if self.invalidate_scope(&scope) {
@@ -279,23 +277,28 @@ impl SessionState {
     }
 
     /// Flag the facts and canvas changes this agent missed while checked out:
-    /// those newer than its last fetch for a channel it holds a session in.
+    /// for each live session, those newer than its own last fetch.
     fn catch_up_changes(
         &mut self,
         facts_changed_at: &HashMap<Uuid, Instant>,
         canvas_changed_at: &HashMap<Uuid, Instant>,
     ) {
-        let missed = |fetched: &HashMap<Uuid, Instant>, channel: &Uuid, changed: &Instant| {
-            fetched.get(channel).is_none_or(|at| at < changed)
+        let missed = |fetched: &HashMap<SessionScope, Instant>,
+                      changes: &HashMap<Uuid, Instant>,
+                      scope: &SessionScope| {
+            changes
+                .get(&scope.channel_id())
+                .is_some_and(|changed| fetched.get(scope).is_none_or(|at| at < changed))
         };
-        for (channel, changed) in facts_changed_at {
-            if missed(&self.facts_fetched_at, channel, changed) {
-                self.mark_facts_changed(channel);
+        let scopes: Vec<SessionScope> = self.sessions.keys().cloned().collect();
+        for scope in scopes {
+            if missed(&self.facts_fetched_at, facts_changed_at, &scope) {
+                self.facts_sections.remove(&scope);
+                self.facts_refresh_pending.insert(scope.clone());
             }
-        }
-        for (channel, changed) in canvas_changed_at {
-            if missed(&self.canvas_fetched_at, channel, changed) {
-                self.mark_canvas_changed(channel);
+            if missed(&self.canvas_fetched_at, canvas_changed_at, &scope) {
+                self.canvas_sections.remove(&scope);
+                self.canvas_refresh_pending.insert(scope);
             }
         }
     }
@@ -318,8 +321,8 @@ impl SessionState {
         }
         for scope in scopes {
             self.facts_sections.remove(&scope);
+            self.facts_refresh_pending.insert(scope);
         }
-        self.facts_refresh_pending.insert(*channel_id);
         true
     }
 
@@ -354,12 +357,17 @@ impl SessionState {
     /// read, which is what this replaces, lost the news entirely when a turn
     /// failed, timed out or was cancelled: the flag was already gone, so the
     /// agent went on answering from a facts list its channel had changed.
-    pub(crate) fn mark_refresh_delivered(&mut self, channel_id: &Uuid, facts: bool, canvas: bool) {
+    pub(crate) fn mark_refresh_delivered(
+        &mut self,
+        scope: &SessionScope,
+        facts: bool,
+        canvas: bool,
+    ) {
         if facts {
-            self.facts_refresh_pending.remove(channel_id);
+            self.facts_refresh_pending.remove(scope);
         }
         if canvas {
-            self.canvas_refresh_pending.remove(channel_id);
+            self.canvas_refresh_pending.remove(scope);
         }
     }
 
@@ -381,8 +389,8 @@ impl SessionState {
         }
         for scope in scopes {
             self.canvas_sections.remove(&scope);
+            self.canvas_refresh_pending.insert(scope);
         }
-        self.canvas_refresh_pending.insert(*channel_id);
         true
     }
 
@@ -395,8 +403,8 @@ impl SessionState {
             || self.canvas_sections.keys().any(matches)
             || self.deliveries.keys().any(matches)
             || self.facts_sections.keys().any(matches)
-            || self.facts_refresh_pending.contains(channel_id)
-            || self.canvas_refresh_pending.contains(channel_id)
+            || self.facts_refresh_pending.iter().any(matches)
+            || self.canvas_refresh_pending.iter().any(matches)
     }
 }
 
@@ -2942,8 +2950,8 @@ pub async fn run_prompt_task(
         let needs_repos = is_new_channel_session && !agent.state.repos_sections.contains_key(scope);
         if is_new_channel_session {
             let now = Instant::now();
-            agent.state.facts_fetched_at.insert(cid, now);
-            agent.state.canvas_fetched_at.insert(cid, now);
+            agent.state.facts_fetched_at.insert(scope.clone(), now);
+            agent.state.canvas_fetched_at.insert(scope.clone(), now);
             let (is_dm, resolved_channel, resolved_channel_type) =
                 resolve_new_session_channel_context(resolved_channel_info.as_ref()).await;
             title_channel = resolved_channel;
@@ -3044,15 +3052,11 @@ pub async fn run_prompt_task(
     let mut facts_refresh: Option<String> = None;
     let mut facts_refresh_taken = false;
     if let PromptSource::Channel(scope) = &source {
-        if agent
-            .state
-            .facts_refresh_pending
-            .contains(&scope.channel_id())
-        {
+        if agent.state.facts_refresh_pending.contains(scope) {
             agent
                 .state
                 .facts_fetched_at
-                .insert(scope.channel_id(), Instant::now());
+                .insert(scope.clone(), Instant::now());
             facts_refresh = crate::facts_fetch::fetch_facts_section(
                 scope.channel_id(),
                 &ctx.rest_client,
@@ -3074,15 +3078,11 @@ pub async fn run_prompt_task(
     let mut canvas_refresh: Option<String> = None;
     let mut canvas_refresh_taken = false;
     if let PromptSource::Channel(scope) = &source {
-        if agent
-            .state
-            .canvas_refresh_pending
-            .contains(&scope.channel_id())
-        {
+        if agent.state.canvas_refresh_pending.contains(scope) {
             agent
                 .state
                 .canvas_fetched_at
-                .insert(scope.channel_id(), Instant::now());
+                .insert(scope.clone(), Instant::now());
             let (is_dm, _, _) =
                 resolve_new_session_channel_context(resolved_channel_info.as_ref()).await;
             if is_dm {
@@ -3811,7 +3811,7 @@ pub async fn run_prompt_task(
                                 &pending_hydrated_thread_roots,
                             );
                             agent.state.mark_refresh_delivered(
-                                &scope.channel_id(),
+                                scope,
                                 facts_refresh_taken,
                                 canvas_refresh_taken,
                             );
@@ -3860,7 +3860,7 @@ pub async fn run_prompt_task(
                     &pending_hydrated_thread_roots,
                 );
                 agent.state.mark_refresh_delivered(
-                    &scope.channel_id(),
+                    scope,
                     facts_refresh_taken,
                     canvas_refresh_taken,
                 );
@@ -6479,11 +6479,11 @@ pub(crate) mod tests {
         assert!(state.mark_canvas_changed(&ch));
 
         // A turn composes the notices and then fails: nothing is marked.
-        assert!(state.facts_refresh_pending.contains(&ch));
-        assert!(state.canvas_refresh_pending.contains(&ch));
+        assert!(state.facts_refresh_pending.contains(&scope));
+        assert!(state.canvas_refresh_pending.contains(&scope));
 
         // The next turn succeeds and carries both.
-        state.mark_refresh_delivered(&ch, true, true);
+        state.mark_refresh_delivered(&scope, true, true);
         assert!(state.facts_refresh_pending.is_empty());
         assert!(state.canvas_refresh_pending.is_empty());
     }
@@ -6494,18 +6494,16 @@ pub(crate) mod tests {
     fn refresh_notices_clear_independently() {
         let mut state = SessionState::default();
         let ch = Uuid::new_v4();
-        state.sessions.insert(
-            SessionScope::Conversation { channel_id: ch },
-            "sess-1".to_string(),
-        );
+        let scope = SessionScope::Conversation { channel_id: ch };
+        state.sessions.insert(scope.clone(), "sess-1".to_string());
         state.mark_facts_changed(&ch);
         state.mark_canvas_changed(&ch);
 
-        state.mark_refresh_delivered(&ch, true, false);
+        state.mark_refresh_delivered(&scope, true, false);
 
         assert!(state.facts_refresh_pending.is_empty());
         assert!(
-            state.canvas_refresh_pending.contains(&ch),
+            state.canvas_refresh_pending.contains(&scope),
             "an undelivered canvas notice must outlive the turn"
         );
     }
@@ -6517,30 +6515,53 @@ pub(crate) mod tests {
     fn changes_missed_mid_turn_are_caught_up_on_return() {
         let mut state = SessionState::default();
         let ch = Uuid::new_v4();
-        state.sessions.insert(
-            SessionScope::Conversation { channel_id: ch },
-            "sess-1".to_string(),
-        );
+        let scope = SessionScope::Conversation { channel_id: ch };
+        state.sessions.insert(scope.clone(), "sess-1".to_string());
         let fetched = Instant::now();
-        state.facts_fetched_at.insert(ch, fetched);
-        state.canvas_fetched_at.insert(ch, fetched);
+        state.facts_fetched_at.insert(scope.clone(), fetched);
+        state.canvas_fetched_at.insert(scope.clone(), fetched);
         let changed = HashMap::from([(ch, fetched + Duration::from_secs(1))]);
 
         state.catch_up_changes(&changed, &changed);
-        assert!(state.facts_refresh_pending.contains(&ch));
-        assert!(state.canvas_refresh_pending.contains(&ch));
+        assert!(state.facts_refresh_pending.contains(&scope));
+        assert!(state.canvas_refresh_pending.contains(&scope));
 
-        state.mark_refresh_delivered(&ch, true, true);
+        state.mark_refresh_delivered(&scope, true, true);
         state
             .facts_fetched_at
-            .insert(ch, fetched + Duration::from_secs(2));
+            .insert(scope.clone(), fetched + Duration::from_secs(2));
         state
             .canvas_fetched_at
-            .insert(ch, fetched + Duration::from_secs(2));
+            .insert(scope.clone(), fetched + Duration::from_secs(2));
         state.catch_up_changes(&changed, &changed);
         assert!(
             state.facts_refresh_pending.is_empty() && state.canvas_refresh_pending.is_empty(),
             "a change already fetched must not be delivered again"
+        );
+    }
+
+    /// Under the thread policy a channel holds a session per thread. A change
+    /// reaches each of them, and one thread's turn delivering it leaves the
+    /// others still owed it.
+    #[test]
+    fn every_thread_of_a_channel_gets_the_refresh() {
+        let mut state = SessionState::default();
+        let ch = Uuid::new_v4();
+        let thread = |root: char| SessionScope::Thread {
+            channel_id: ch,
+            root_event_id: root.to_string().repeat(64),
+        };
+        let (first, second) = (thread('a'), thread('b'));
+        state.sessions.insert(first.clone(), "sess-a".to_string());
+        state.sessions.insert(second.clone(), "sess-b".to_string());
+
+        assert!(state.mark_facts_changed(&ch));
+        state.mark_refresh_delivered(&first, true, false);
+
+        assert!(!state.facts_refresh_pending.contains(&first));
+        assert!(
+            state.facts_refresh_pending.contains(&second),
+            "the other thread has not had its turn yet"
         );
     }
 
@@ -6566,7 +6587,7 @@ pub(crate) mod tests {
             .insert(scope.clone(), "<channel-facts>\nstale".to_string());
 
         assert!(state.mark_facts_changed(&ch));
-        assert!(state.facts_refresh_pending.contains(&ch));
+        assert!(state.facts_refresh_pending.contains(&scope));
         assert!(
             !state.facts_sections.contains_key(&scope),
             "the stale render must not survive the change that invalidated it"
@@ -6603,7 +6624,7 @@ revision A"
         );
 
         assert!(state.mark_canvas_changed(&ch));
-        assert!(state.canvas_refresh_pending.contains(&ch));
+        assert!(state.canvas_refresh_pending.contains(&scope));
         assert!(
             !state.canvas_sections.contains_key(&scope),
             "revision A must not survive the change that superseded it"
@@ -8275,6 +8296,7 @@ f",
                 event,
                 prompt_tag: "@mention".into(),
                 received_at: std::time::Instant::now(),
+                requester: None,
             }],
             cancelled_events: vec![],
             cancel_reason: None,
@@ -8648,6 +8670,7 @@ done"#
                     event,
                     prompt_tag: "test".into(),
                     received_at: std::time::Instant::now(),
+                    requester: None,
                 }],
                 cancelled_events: vec![],
                 cancel_reason: None,
@@ -8849,6 +8872,7 @@ done"#
                 event: root,
                 prompt_tag: "@mention".into(),
                 received_at: std::time::Instant::now(),
+                requester: None,
             }],
             cancelled_events: vec![],
             cancel_reason: None,
@@ -8861,6 +8885,7 @@ done"#
                 event: trigger,
                 prompt_tag: "@mention".into(),
                 received_at: std::time::Instant::now(),
+                requester: None,
             }],
             cancelled_events: vec![],
             cancel_reason: None,
@@ -8954,12 +8979,14 @@ done"#
                 event: new_event.clone(),
                 prompt_tag: "test".into(),
                 received_at: std::time::Instant::now(),
+                requester: None,
             }],
             cancelled_events: vec![crate::queue::BatchEvent {
                 edit: None,
                 event: carry_over.clone(),
                 prompt_tag: "test".into(),
                 received_at: std::time::Instant::now(),
+                requester: None,
             }],
             cancel_reason: Some(crate::queue::CancelReason::Steer),
         };
@@ -8971,6 +8998,7 @@ done"#
                 event: next_event,
                 prompt_tag: "test".into(),
                 received_at: std::time::Instant::now(),
+                requester: None,
             }],
             cancelled_events: vec![],
             cancel_reason: None,
@@ -9129,6 +9157,7 @@ done"#
                 event: trigger,
                 prompt_tag: "test".into(),
                 received_at: std::time::Instant::now(),
+                requester: None,
             }],
             cancelled_events: vec![],
             cancel_reason: None,
@@ -9413,6 +9442,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
                 event: trigger,
                 prompt_tag: "@mention".into(),
                 received_at: std::time::Instant::now(),
+                requester: None,
             }],
             cancelled_events: vec![],
             cancel_reason: None,
@@ -9467,6 +9497,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
                 event: trigger,
                 prompt_tag: "@mention".into(),
                 received_at: std::time::Instant::now(),
+                requester: None,
             }],
             cancelled_events: vec![],
             cancel_reason: None,
@@ -9708,6 +9739,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
                 event,
                 prompt_tag: "test".into(),
                 received_at: std::time::Instant::now(),
+                requester: None,
             }],
             cancelled_events: vec![],
             cancel_reason: None,
@@ -9795,6 +9827,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
             event: cancelled,
             prompt_tag: "cancelled".into(),
             received_at: std::time::Instant::now(),
+            requester: None,
         });
         let target = resolve_context_target(&batch, false);
         let context = ConversationContext::Thread {
@@ -10478,6 +10511,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
                 event,
                 prompt_tag: "test".into(),
                 received_at: std::time::Instant::now(),
+                requester: None,
             }],
             cancelled_events: vec![],
             cancel_reason: None,
@@ -12472,6 +12506,7 @@ done"#
                 event,
                 prompt_tag: "test".into(),
                 received_at: std::time::Instant::now(),
+                requester: None,
             }],
             cancelled_events: vec![],
             cancel_reason: None,

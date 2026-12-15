@@ -106,6 +106,46 @@ pub(crate) fn tip_reachability(dir: &Path, commit: &str) -> TipReachability {
     }
 }
 
+/// The checks a pull request's tip must pass, for `pr open` and `pr update`:
+/// it is on the remote, and — when this checkout is a clone of the target
+/// repository itself — it is not already on the default branch, which would
+/// leave nothing to review. In a fork's clone `origin` is the fork, whose
+/// default branch says nothing about the target's, so that check is skipped.
+pub(crate) fn check_tip(
+    dir: &Path,
+    commit: &str,
+    repo_owner: &str,
+    repo_id: &str,
+) -> Result<(), CliError> {
+    verdict(tip_reachability(dir, commit), commit)?;
+    let target = crate::repos_root::origin_of(dir)
+        .and_then(|origin| crate::repos_root::git_path(&origin))
+        .is_some_and(|(owner, id)| owner == repo_owner.to_ascii_lowercase() && id == repo_id);
+    let branch = default_branch(dir);
+    if target && already_on(dir, commit, &branch) {
+        return Err(CliError::Usage(format!(
+            "commit {} is already on {branch}, so the pull request would have nothing to review. \
+             Commit the change on its own branch, push it, and use that commit.",
+            short(commit)
+        )));
+    }
+    Ok(())
+}
+
+/// Whether `commit` is provably on the remote's `branch` (the fetch in
+/// `tip_reachability` ran first); anything git cannot answer is "no".
+fn already_on(dir: &Path, commit: &str, branch: &str) -> bool {
+    git_ok(
+        dir,
+        &[
+            "merge-base",
+            "--is-ancestor",
+            commit,
+            &format!("origin/{branch}"),
+        ],
+    )
+}
+
 /// The remote's default branch, from `refs/remotes/origin/HEAD`.
 ///
 /// This is the *target* of a pull request, and it is not the same thing as
@@ -295,5 +335,51 @@ mod tests {
         assert!(merge_base(&work, &head(&work), "no-such-branch").is_none());
         let empty = tempfile::tempdir().expect("temp");
         assert!(merge_base(empty.path(), &"a".repeat(40), "main").is_none());
+    }
+
+    /// A tip already on the target's default branch has nothing to review;
+    /// a pushed branch tip passes, and so does any tip in a fork's clone.
+    #[test]
+    fn a_tip_already_on_the_default_branch_is_refused_in_the_targets_clone() {
+        let root = tempfile::tempdir().expect("root");
+        let git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.org")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.org")
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let remote = root.path().join("git").join("owner").join("notes");
+        std::fs::create_dir_all(&remote).expect("remote dir");
+        git(&remote, &["init", "--bare", "-q", "-b", "main"]);
+        let work = root.path().join("work");
+        std::fs::create_dir_all(&work).expect("work dir");
+        git(&work, &["init", "-q", "-b", "main"]);
+        git(
+            &work,
+            &["remote", "add", "origin", remote.to_str().expect("utf8")],
+        );
+        git(&work, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        git(&work, &["push", "-q", "origin", "main"]);
+        git(&work, &["remote", "set-head", "origin", "main"]);
+        let on_main = git(&work, &["rev-parse", "HEAD"]);
+        git(&work, &["checkout", "-q", "-b", "change"]);
+        git(&work, &["commit", "-q", "--allow-empty", "-m", "two"]);
+        git(&work, &["push", "-q", "origin", "change"]);
+        let on_branch = git(&work, &["rev-parse", "HEAD"]);
+
+        assert!(check_tip(&work, &on_main, "owner", "notes").is_err());
+        assert!(check_tip(&work, &on_branch, "owner", "notes").is_ok());
+        assert!(
+            check_tip(&work, &on_main, "someone-else", "notes").is_ok(),
+            "a fork's clone says nothing about the target's default branch"
+        );
     }
 }

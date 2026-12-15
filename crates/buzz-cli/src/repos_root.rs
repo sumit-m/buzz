@@ -91,7 +91,7 @@ fn is_checkout_of(checkout: &Path, clone_url: Option<&str>) -> bool {
 }
 
 /// The `origin` remote's URL, read from the checkout's own config file.
-fn origin_of(checkout: &Path) -> Option<String> {
+pub(crate) fn origin_of(checkout: &Path) -> Option<String> {
     let output = std::process::Command::new("git")
         .arg("config")
         .arg("--file")
@@ -106,7 +106,7 @@ fn origin_of(checkout: &Path) -> Option<String> {
 }
 
 /// The `(owner, id)` a relay clone URL ends in: `…/git/<owner>/<id>[.git]`.
-fn git_path(url: &str) -> Option<(String, String)> {
+pub(crate) fn git_path(url: &str) -> Option<(String, String)> {
     let (_, tail) = url.trim_end_matches('/').rsplit_once("/git/")?;
     let (owner, id) = tail.split_once('/')?;
     let id = id.strip_suffix(".git").unwrap_or(id);

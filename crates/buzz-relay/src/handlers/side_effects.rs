@@ -3902,6 +3902,19 @@ async fn handle_a_tag_deletion(
                 "workflow deletion requires atomic persistence"
             ));
         }
+        // LOCAL DIVERGENCE (sumit-m/buzz): deleting a repo announcement is
+        // permanent: the git objects, the ref state, the satellite events and
+        // the name go too, under the NIP-09 at-or-before rule. See `repo_delete`.
+        KIND_GIT_REPO_ANNOUNCEMENT => {
+            super::repo_delete::delete_repository(
+                state,
+                tenant.community(),
+                pubkey_hex,
+                d_tag,
+                event.created_at.as_secs() as i64,
+            )
+            .await?;
+        }
         // Other NIP-33 events have no executable workflow projection.
         k if is_parameterized_replaceable(k) => {
             let pubkey_bytes = match hex::decode(pubkey_hex) {
@@ -3938,15 +3951,6 @@ async fn handle_a_tag_deletion(
                     d_tag = d_tag,
                     "NIP-09 a-tag deletion: soft-deleted addressable event by coordinate"
                 );
-                // Deleting a repo announcement is permanent: the git objects,
-                // the ref state, the satellite events and the name go too.
-                // Gated on `deleted` — a replayed tombstone matches nothing
-                // under NIP-09's at-or-before rule and must destroy nothing,
-                // which matters here because the name is released and the
-                // coordinate may by then belong to a different owner.
-                if k == KIND_GIT_REPO_ANNOUNCEMENT {
-                    super::repo_delete::delete_repository(tenant, state, pubkey_hex, d_tag).await;
-                }
             } else {
                 tracing::debug!(
                     kind = k,

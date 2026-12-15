@@ -10,6 +10,9 @@ CREATE TABLE git_repo_names (
     authority_version BIGINT NOT NULL DEFAULT 0,
     channel_id        UUID,
     manifest          TEXT,
+    -- LOCAL DIVERGENCE (sumit-m/buzz): set while a repository delete runs;
+    -- see migrations/20261215092827_git_repo_deleting.sql.
+    deleting_at       TIMESTAMPTZ,
     PRIMARY KEY (community_id, repo_id)
 );
 CREATE INDEX idx_git_repo_names_owner ON git_repo_names (community_id, owner_pubkey);

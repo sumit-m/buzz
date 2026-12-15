@@ -19,42 +19,35 @@
 //! reaches any side-effect handler. Do not add a second check here — a
 //! duplicate that drifts from the original is worse than none.
 //!
-//! ## What makes it safe to run
+//! ## Ordering
 //!
-//! [`delete_repository`] is called only when `soft_delete_by_coordinate`
-//! reports it actually removed a row. That is the load-bearing gate. The
-//! coordinate delete is bounded by NIP-09's at-or-before rule, so a replayed or
-//! delayed tombstone matches nothing and this never runs — which matters
-//! because the name is released here, so by the time a stale tombstone arrives
-//! the coordinate may belong to a different owner entirely.
+//! 1. **One DB transaction** ([`buzz_db::Db::begin_repo_delete`]): lock the
+//!    name row, soft-delete the announcement (at or before the tombstone, the
+//!    NIP-09 rule, so a replayed tombstone matches nothing and destroys
+//!    nothing), the relay-signed ref state and the patches, issues and
+//!    statuses, revoke the grants, and mark the row. From its commit, lands
+//!    and reads are refused (no announcement) and so are announcements (the
+//!    mark), so nothing writes the prefix.
+//! 2. **Objects**: the pointer first, then list and delete until a listing is
+//!    empty.
+//! 3. **The name**: delete the marked row. Only now can the name be claimed
+//!    again, and a new claim starts from an empty prefix.
 //!
-//! Combined with the pre-store check, the destructive step is doubly gated
-//! without a line of new authorization code: validation proves the actor owns
-//! the coordinate, and the delete is keyed on that same verified pubkey.
-//!
-//! ## Ordering: objects first, name last
-//!
-//! S3 has no atomic prefix delete — it is list-then-delete in a loop — so a
-//! crash partway through leaves objects behind. This is the one residue in the
-//! design that cannot self-heal, because inline reconciliation only ever runs
-//! on a repo that still exists and gets pushed to; once the name is released
-//! nothing will look at that prefix again.
-//!
-//! So: objects first, name last. Crash in between and the repository still
-//! exists, so re-running the delete finishes the job — deleting an
-//! already-deleted key is a no-op. Release the name first and crash, and the
-//! prefix is both stranded *and* claimable: another owner takes the name and
-//! writes into a prefix still holding the old repo's objects.
+//! If step 2 fails the row stays marked and the name stays held, so no new
+//! repository can write into a prefix still holding the old one's objects,
+//! and a stale pointer cannot come back under a free name. [`run_sweeper`]
+//! retries such deletes, and so does a re-issued tombstone.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use buzz_core::kind::{
     KIND_GIT_ISSUE, KIND_GIT_PATCH, KIND_GIT_PR_UPDATE, KIND_GIT_PULL_REQUEST,
-    KIND_GIT_REPO_ANNOUNCEMENT, KIND_GIT_REPO_STATE, KIND_GIT_STATUS_CLOSED, KIND_GIT_STATUS_DRAFT,
-    KIND_GIT_STATUS_MERGED, KIND_GIT_STATUS_OPEN,
+    KIND_GIT_STATUS_CLOSED, KIND_GIT_STATUS_DRAFT, KIND_GIT_STATUS_MERGED, KIND_GIT_STATUS_OPEN,
 };
-use buzz_core::TenantContext;
-use tracing::{info, warn};
+use buzz_core::CommunityId;
+use buzz_db::git_repo::RepoDeleteStart;
+use tracing::{debug, info, warn};
 
 use crate::api::git::manifest::RepoScope;
 use crate::api::git::reclaim;
@@ -62,8 +55,8 @@ use crate::state::AppState;
 
 /// Kinds that hang off a repo coordinate and die with it.
 ///
-/// Not the announcement (already deleted, and it is what got us here) and not
-/// the ref state (deleted by coordinate, since the relay signs it rather than
+/// Not the announcement (deleted by the tombstone's coordinate) and not the
+/// ref state (deleted by coordinate, since the relay signs it rather than
 /// the repo owner).
 const SATELLITE_KINDS: &[u32] = &[
     KIND_GIT_PATCH,
@@ -76,29 +69,63 @@ const SATELLITE_KINDS: &[u32] = &[
     KIND_GIT_STATUS_DRAFT,
 ];
 
-/// Erase everything belonging to a repository whose announcement was just
-/// soft-deleted.
+/// How often the sweep looks, the first time at startup.
+const SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// How long a delete stays marked before the sweep takes it.
+const STUCK_AFTER: Duration = Duration::from_secs(10 * 60);
+/// One relay of several sweeps at a time.
+const SWEEP_LOCK_KEY: i64 = 0x4255_5A5A_5245_5044;
+
+/// Delete the repository named by a kind:5's `30617:<owner>:<repo_id>`
+/// coordinate, signed at `tombstone_at`.
 ///
-/// `owner_hex` and `repo_id` come from the deletion's `a` tag; `RepoScope`
-/// re-validates them rather than trusting that, because they have not passed
-/// through the HTTP route that normally checks them and they become a prefix
-/// this function deletes.
-///
-/// Every step is best-effort and independent. A failure is logged and the rest
-/// continues: leaving the name claimed because the object store was briefly
-/// unreachable would be a worse outcome than a partial delete, and re-issuing
-/// the deletion re-runs all of it.
+/// `owner_hex` and `repo_id` come from the deletion's `a` tag. The owner is
+/// lower-cased here, as names and prefixes store it; `RepoScope` re-validates
+/// both rather than trusting them, because they have not passed through the
+/// HTTP route that normally checks them and they become a prefix this
+/// function deletes.
 pub async fn delete_repository(
-    tenant: &TenantContext,
     state: &Arc<AppState>,
+    community: CommunityId,
     owner_hex: &str,
     repo_id: &str,
-) {
-    let community = tenant.community();
-    let coordinate = format!("{KIND_GIT_REPO_ANNOUNCEMENT}:{owner_hex}:{repo_id}");
+    tombstone_at: i64,
+) -> anyhow::Result<()> {
+    let owner = owner_hex.to_ascii_lowercase();
+    let relay = state.relay_keypair.public_key().to_bytes();
+    let satellites: Vec<i32> = SATELLITE_KINDS.iter().map(|kind| *kind as i32).collect();
+    let start = state
+        .db
+        .begin_repo_delete(
+            community,
+            &owner,
+            repo_id,
+            tombstone_at,
+            &relay,
+            &satellites,
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to delete repository {owner}/{repo_id}: {e}"))?;
+    match start {
+        RepoDeleteStart::Nothing => {
+            debug!(repo_id = %repo_id, "repo deletion: no live announcement matched");
+        }
+        RepoDeleteStart::Unmarked => info!(
+            repo_id = %repo_id,
+            "deleted the repository's events; another owner holds the name, so it is left"
+        ),
+        RepoDeleteStart::Marked => {
+            info!(repo_id = %repo_id, "deleted the repository's events");
+            finish(state, community, &owner, repo_id).await;
+        }
+    }
+    Ok(())
+}
 
-    // 1. Objects. First, because the name must outlive them — see module docs.
-    match RepoScope::new(community, owner_hex, repo_id) {
+/// Delete the objects of a marked repository, then its name. A failure
+/// leaves the row marked for [`run_sweeper`].
+async fn finish(state: &AppState, community: CommunityId, owner: &str, repo_id: &str) {
+    match RepoScope::new(community, owner, repo_id) {
         Some(scope) => match reclaim::delete_repo_objects(&state.git_store, &scope).await {
             Ok(reclaimed) => {
                 metrics::counter!("buzz_git_reclaimed_objects_total")
@@ -116,88 +143,64 @@ pub async fn delete_repository(
                 warn!(
                     repo_id = %repo_id,
                     error = %error,
-                    "failed to delete git objects for repository; re-issue the deletion to retry"
+                    "failed to delete git objects for repository; the name stays held and the sweep retries"
                 );
+                return;
             }
         },
-        None => {
-            // Unreachable via a repo the relay itself announced: the announce
-            // path validates both components. Reaching it means a coordinate
-            // was accepted that could not have produced object keys, so there
-            // is nothing under a prefix to delete.
-            warn!(
-                owner = %owner_hex,
-                repo_id = %repo_id,
-                "repo deletion: coordinate does not map to an object prefix; skipping objects"
-            );
-        }
-    }
-
-    // 2. The relay-signed ref state. Signed by the relay, not the owner, so it
-    //    is not covered by the tombstone the owner published.
-    let relay_pubkey = state.relay_keypair.public_key().to_bytes().to_vec();
-    match state
-        .db
-        .soft_delete_by_coordinate(
-            buzz_db::Scope::Community(community),
-            KIND_GIT_REPO_STATE as i32,
-            &relay_pubkey,
-            repo_id,
-            chrono::Utc::now().timestamp(),
-        )
-        .await
-    {
-        Ok(true) => info!(repo_id = %repo_id, "deleted relay-signed git ref state"),
-        Ok(false) => {}
-        Err(error) => warn!(
+        // The announce path validates both components, so a name the relay
+        // reserved always maps to a prefix. One that does not cannot have
+        // objects to delete.
+        None => warn!(
+            owner = %owner,
             repo_id = %repo_id,
-            error = %error,
-            "failed to delete relay-signed git ref state"
+            "repo deletion: coordinate does not map to an object prefix; skipping objects"
         ),
     }
-
-    // 3. Patches, issues, pull requests, statuses.
-    let kinds: Vec<i32> = SATELLITE_KINDS.iter().map(|kind| *kind as i32).collect();
-    match state
-        .db
-        .soft_delete_events_referencing_coordinate(community, &coordinate, &kinds)
-        .await
-    {
-        Ok(0) => {}
-        Ok(deleted) => info!(
-            repo_id = %repo_id,
-            events = deleted,
-            "deleted git events referencing the repository"
-        ),
-        Err(error) => warn!(
-            repo_id = %repo_id,
-            error = %error,
-            "failed to delete git events referencing the repository"
-        ),
-    }
-
-    // 4. The name reservation. Last: while it is held, the coordinate cannot be
-    //    claimed by anyone else, which is what makes an interrupted delete safe
-    //    to re-run. `purge_repo_name` is already scoped to the owner, so it
-    //    cannot free a name a different owner holds.
-    match state
-        .db
-        .purge_repo_name(buzz_db::Scope::Home(community), repo_id, owner_hex)
-        .await
-    {
+    match state.db.finish_repo_delete(community, owner, repo_id).await {
         Ok(0) => {}
         Ok(_) => info!(repo_id = %repo_id, "released git repo name reservation"),
         Err(error) => warn!(
             repo_id = %repo_id,
             error = %error,
-            "failed to release git repo name reservation"
+            "failed to release git repo name reservation; the sweep retries"
         ),
+    }
+}
+
+/// Finish deletes whose objects or name could not be removed: one pass at
+/// startup, then hourly, by one relay at a time. The age guard leaves a
+/// delete that is still running alone.
+pub async fn run_sweeper(state: Arc<AppState>) {
+    let mut ticks = tokio::time::interval(SWEEP_INTERVAL);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticks.tick().await;
+        let leader = match state.db.try_lock_session_leader(SWEEP_LOCK_KEY).await {
+            Ok(Some(leader)) => leader,
+            Ok(None) => continue,
+            Err(e) => {
+                warn!(error = %e, "repo delete sweep could not take its lock");
+                continue;
+            }
+        };
+        match state.db.stuck_repo_deletes(STUCK_AFTER).await {
+            Ok(stuck) => {
+                for (community, owner, repo_id) in stuck {
+                    info!(repo_id = %repo_id, "retrying a stuck repository delete");
+                    finish(&state, community, &owner, &repo_id).await;
+                }
+            }
+            Err(e) => warn!(error = %e, "repo delete sweep failed"),
+        }
+        drop(leader);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use buzz_core::kind::{KIND_GIT_REPO_ANNOUNCEMENT, KIND_GIT_REPO_STATE};
 
     #[test]
     fn satellites_exclude_the_events_deleted_by_coordinate() {

@@ -173,8 +173,17 @@ fn append_workflow_mention_tags(
             Tag::parse(["p", &mentioned])
                 .map_err(|e| ActionSinkError::EventBuild(format!("mention p tag: {e}")))?,
         );
-        // LOCAL DIVERGENCE: the run's own trigger signer gets no authority.
-        if !authored_mentions.contains(&mentioned) || trigger_author == Some(mentioned.as_str()) {
+        if !authored_mentions.contains(&mentioned) {
+            continue;
+        }
+        // LOCAL DIVERGENCE: the run's own trigger signer gets no authority, so
+        // its message can't wake it through its own watch. A non-waking tag
+        // still names them, so the agent knows who the run is for.
+        if trigger_author == Some(mentioned.as_str()) {
+            tags.push(
+                Tag::parse(["buzz:workflow-named", &mentioned])
+                    .map_err(|e| ActionSinkError::EventBuild(format!("workflow named tag: {e}")))?,
+            );
             continue;
         }
         if !may_direct_agents {
@@ -1032,6 +1041,11 @@ mod tests {
         assert!(tags
             .iter()
             .any(|tag| tag.as_slice() == ["p", agent.as_str()]));
+        assert!(
+            tags.iter()
+                .any(|tag| tag.as_slice() == ["buzz:workflow-named", agent.as_str()]),
+            "the signer is still named as who the run is for"
+        );
     }
 
     #[test]

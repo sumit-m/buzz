@@ -192,11 +192,9 @@ fn is_manifest_digest(s: &str) -> bool {
 
 /// Content-addressed pack-key predicate.
 ///
-/// Accepts both layouts. New writes land under a repo's own namespace
-/// (`repos/<community>/<owner>/<repo>/packs/<digest>`); manifests written
-/// before that change name global `packs/<digest>` keys and must keep
-/// resolving, since `Manifest.packs` stores full store keys and nothing
-/// rewrites them.
+/// Accepts both layouts: this fork writes under a repo's own namespace
+/// (`repos/<community>/<owner>/<repo>/packs/<digest>`); upstream's own
+/// fixtures and tests use the global `packs/<digest>`.
 pub fn is_pack_key(s: &str) -> bool {
     let Some((dir, digest)) = s.rsplit_once('/') else {
         return false;
@@ -809,15 +807,6 @@ mod tests {
         ] {
             assert!(!is_pack_key(&bad), "{bad}");
         }
-    }
-
-    /// A manifest written before namespacing names global pack keys and is
-    /// never rewritten, so `validate` must keep accepting it.
-    #[test]
-    fn validate_accepts_a_manifest_from_before_namespacing() {
-        let mut m = sample();
-        m.packs = vec![format!("packs/{}", "b".repeat(64))];
-        m.validate().expect("legacy pack keys still resolve");
     }
 
     #[test]

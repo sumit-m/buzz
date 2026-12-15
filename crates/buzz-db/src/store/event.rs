@@ -1977,8 +1977,8 @@ pub async fn purge_deleted_event(
     let mut doomed = thread.clone();
     doomed.extend(reaction_events);
     media.extend(super::media_gc::media_hashes_of_events(&mut tx, community_id, &doomed).await?);
-    media.sort();
-    media.dedup();
+    media.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+    media.dedup_by(|later, kept| later.0 == kept.0);
 
     // Live descendants only: the target's own count went with its soft delete,
     // and so did that of any reply soft-deleted before.
@@ -2048,8 +2048,9 @@ pub async fn purge_deleted_event(
 pub struct PurgedEvents {
     /// Every destroyed event id.
     pub ids: Vec<Vec<u8>>,
-    /// Lowercase media hashes the destroyed events attached.
-    pub media: Vec<String>,
+    /// Lowercase media hashes the destroyed events attached, each with the
+    /// newest of those events' times (Unix s).
+    pub media: Vec<(String, i64)>,
 }
 
 /// Physically delete every event in a channel, the channel row, and all

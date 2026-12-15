@@ -966,6 +966,7 @@ impl NormalListenerIngress {
             prompt_tag: prompt_tag.clone(),
             received_at,
             edit: edit.clone(),
+            requester: Some(effective_author.clone()),
         };
         let channel_id = buzz_event.channel_id;
         let accepted = queue.push(QueuedEvent {
@@ -975,6 +976,7 @@ impl NormalListenerIngress {
             received_at,
             prompt_tag,
             edit,
+            requester: Some(effective_author.clone()),
         });
         QueuedNormalListenerEvent {
             accepted,
@@ -5036,6 +5038,7 @@ mod try_native_steer_fallback_log_tests {
                 received_at: std::time::Instant::now(),
                 prompt_tag: "mention".into(),
                 edit: None,
+                requester: None,
             }),
             "queued event must be accepted before the steer attempt"
         );
@@ -5052,6 +5055,7 @@ mod try_native_steer_fallback_log_tests {
                     prompt_tag: "mention".into(),
                     received_at: std::time::Instant::now(),
                     edit: None,
+                    requester: None,
                 },
                 &steer_ack_tx,
             )
@@ -7442,6 +7446,7 @@ mod owner_control_command_tests {
             event: make_event(KIND_STREAM_MESSAGE, "held", None),
             received_at: oldest,
             prompt_tag: "test".into(),
+            requester: None,
         });
         for i in 0..500 {
             queue.push(queue::QueuedEvent {
@@ -7451,6 +7456,7 @@ mod owner_control_command_tests {
                 event: make_event(KIND_STREAM_MESSAGE, &format!("new-{i}"), None),
                 received_at: std::time::Instant::now(),
                 prompt_tag: "test".into(),
+                requester: None,
             });
         }
 
@@ -10614,6 +10620,7 @@ mod edit_native_steer_tests {
                 target_event_id: original.id.to_hex(),
                 target_thread_tags: queue::parse_thread_tags(&original),
             }),
+            requester: None,
         };
         let body = native_steer_body(Uuid::new_v4(), &be);
         assert!(
@@ -11886,6 +11893,7 @@ mod error_outcome_emission_tests {
             event,
             received_at: std::time::Instant::now(),
             prompt_tag: "t".into(),
+            requester: None,
         });
         let batch = queue.flush_next().expect("flush thread batch");
         assert!(queue.is_scope_in_flight(&scope));
@@ -12083,6 +12091,7 @@ mod error_outcome_emission_tests {
                     event,
                     prompt_tag: "test".into(),
                     received_at: std::time::Instant::now(),
+                    requester: None,
                 }],
                 cancelled_events: vec![],
                 cancel_reason: None,
@@ -12194,6 +12203,7 @@ mod error_outcome_emission_tests {
                     event,
                     prompt_tag: "test".into(),
                     received_at: std::time::Instant::now(),
+                    requester: None,
                 }],
                 cancelled_events: vec![],
                 cancel_reason: None,
@@ -12319,6 +12329,7 @@ mod error_outcome_emission_tests {
                     .unwrap(),
                 prompt_tag: "test".into(),
                 received_at: std::time::Instant::now(),
+                requester: None,
             }],
             cancelled_events: vec![],
             cancel_reason: None,
@@ -12417,6 +12428,7 @@ mod error_outcome_emission_tests {
                     .unwrap(),
                 prompt_tag: "test".into(),
                 received_at: std::time::Instant::now(),
+                requester: None,
             }],
             cancelled_events: vec![],
             cancel_reason: None,
@@ -12498,6 +12510,7 @@ mod error_outcome_emission_tests {
                 event: original_event.clone(),
                 prompt_tag: "test".into(),
                 received_at: std::time::Instant::now(),
+                requester: None,
             }],
             cancelled_events: vec![],
             cancel_reason: Some(CancelReason::Steer),
@@ -12531,6 +12544,7 @@ mod error_outcome_emission_tests {
             event: new_event.clone(),
             received_at: std::time::Instant::now(),
             prompt_tag: "test".into(),
+            requester: None,
         });
         let config = test_config();
         let mut heartbeat_in_flight = false;
@@ -12773,6 +12787,7 @@ mod error_outcome_emission_tests {
                 event,
                 prompt_tag: "test".into(),
                 received_at: std::time::Instant::now(),
+                requester: None,
             }],
             cancelled_events: vec![],
             cancel_reason: None,
@@ -12929,6 +12944,7 @@ mod error_outcome_emission_tests {
                 event,
                 prompt_tag: "test".into(),
                 received_at: std::time::Instant::now(),
+                requester: None,
             }],
             cancelled_events: vec![],
             cancel_reason: None,
@@ -13036,6 +13052,7 @@ mod error_outcome_emission_tests {
                 event,
                 prompt_tag: "test".into(),
                 received_at: std::time::Instant::now(),
+                requester: None,
             }],
             cancelled_events: vec![],
             cancel_reason: None,
@@ -13316,6 +13333,7 @@ mod error_outcome_emission_tests {
                 event,
                 prompt_tag: "test".into(),
                 received_at: std::time::Instant::now(),
+                requester: None,
             }],
             cancelled_events: vec![],
             cancel_reason: None,

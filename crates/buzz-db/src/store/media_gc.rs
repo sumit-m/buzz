@@ -11,17 +11,19 @@ use uuid::Uuid;
 
 use crate::{CommunityId, Db, Result};
 
-/// Media hashes named by `imeta` tags of `ids`, read before those rows go.
+/// Media hashes named by `imeta` tags of `ids`, read before those rows go,
+/// each with the newest of those events' times (Unix s).
 pub(crate) async fn media_hashes_of_events(
     conn: &mut PgConnection,
     community_id: CommunityId,
     ids: &[Vec<u8>],
-) -> Result<Vec<String>> {
-    Ok(sqlx::query_scalar(
-        "SELECT DISTINCT lower(m[1]) FROM events e \
+) -> Result<Vec<(String, i64)>> {
+    Ok(sqlx::query_as(
+        "SELECT lower(m[1]), max(extract(epoch FROM e.created_at))::bigint FROM events e \
            CROSS JOIN LATERAL jsonb_array_elements(e.tags) AS t(tag) \
            CROSS JOIN LATERAL regexp_matches(t.tag::text, '([0-9A-Fa-f]{64})', 'g') AS m \
-          WHERE e.community_id = $1 AND e.id = ANY($2) AND t.tag->>0 = 'imeta'",
+          WHERE e.community_id = $1 AND e.id = ANY($2) AND t.tag->>0 = 'imeta' \
+          GROUP BY 1",
     )
     .bind(community_id.as_uuid())
     .bind(ids)

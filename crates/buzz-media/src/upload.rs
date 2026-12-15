@@ -51,6 +51,20 @@ struct BufferedUploadInput<'a> {
     attribution: Option<UploadAttribution>,
 }
 
+/// LOCAL DIVERGENCE: a repeat upload of known bytes stamps the sidecar with
+/// now, so deleting an older message that attached them doesn't reclaim what
+/// this upload is about to attach (buzz-relay `media_gc`).
+async fn restamp_sidecar(
+    storage: &MediaStorage,
+    ctx: &TenantContext,
+    sha256: &str,
+) -> Result<BlobMeta, MediaError> {
+    let mut meta = storage.get_sidecar(ctx, sha256).await?;
+    meta.uploaded_at = chrono::Utc::now().timestamp();
+    storage.put_sidecar(ctx, sha256, &meta).await?;
+    Ok(meta)
+}
+
 async fn process_buffered_upload<V, M, Fut>(
     input: BufferedUploadInput<'_>,
     validate: V,
@@ -96,7 +110,7 @@ where
     let sidecar_exists = storage.head(&meta_key).await?;
     let blob_exists = storage.head(&key).await?;
     if sidecar_exists && blob_exists {
-        let meta = storage.get_sidecar(ctx, &sha256).await?;
+        let meta = restamp_sidecar(storage, ctx, &sha256).await?;
         // A re-upload of known bytes is still a distinct upload *event*: no
         // blob PUT happens, so without this record the uploader would be
         // invisible to the moderation pipeline (and takedown re-uploads
@@ -431,7 +445,7 @@ pub async fn process_video_upload(
     let sidecar_exists = storage.head(&meta_key).await?;
     let blob_exists = storage.head(&key).await?;
     if sidecar_exists && blob_exists {
-        let meta = storage.get_sidecar(ctx, &sha256_hex).await?;
+        let meta = restamp_sidecar(storage, ctx, &sha256_hex).await?;
         // Re-upload of known bytes: still a distinct upload event — see the
         // buffered path's short-circuit for the rationale.
         if let Some(attribution) = &attribution {

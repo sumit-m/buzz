@@ -32,27 +32,49 @@ pub(crate) async fn media_hashes_of_events(
 }
 
 impl Db {
-    /// The hashes among `hashes` that nothing in this community uses any more.
+    /// The hashes among `hashes` that nothing in this community uses any more,
+    /// in the order given. A hash an `imeta` tag names is found through the
+    /// tags index; only the rest need the one pass over the community's text.
     pub async fn unused_media(
         &self,
         community_id: CommunityId,
         hashes: &[String],
     ) -> Result<Vec<String>> {
-        Ok(sqlx::query_scalar(
-            "SELECT h FROM unnest($2::text[]) AS h \
+        let untagged: Vec<String> = sqlx::query_scalar(
+            "SELECT h FROM unnest($2::text[]) WITH ORDINALITY AS u(h, n) \
               WHERE NOT EXISTS (SELECT 1 FROM events e \
                                  WHERE e.community_id = $1 AND e.deleted_at IS NULL \
-                                   AND (strpos(lower(e.tags::text), h) > 0 \
-                                        OR strpos(lower(e.content), h) > 0)) \
+                                   AND e.tags @> jsonb_build_array(jsonb_build_array('imeta', 'x ' || h))) \
+              ORDER BY n",
+        )
+        .bind(community_id.as_uuid())
+        .bind(hashes)
+        .fetch_all(&self.pool)
+        .await?;
+        if untagged.is_empty() {
+            return Ok(untagged);
+        }
+        // One scan of the community's events, each lowered once (`OFFSET 0`
+        // keeps the subquery from being inlined into the per-hash test).
+        Ok(sqlx::query_scalar(
+            "WITH mentioned AS ( \
+               SELECT DISTINCT h FROM \
+                 (SELECT lower(e.tags::text) AS tags, lower(e.content) AS content FROM events e \
+                   WHERE e.community_id = $1 AND e.deleted_at IS NULL OFFSET 0) AS e \
+                 CROSS JOIN LATERAL unnest($2::text[]) AS h \
+                WHERE strpos(e.tags, h) > 0 OR strpos(e.content, h) > 0) \
+             SELECT h FROM unnest($2::text[]) WITH ORDINALITY AS u(h, n) \
+              WHERE h NOT IN (SELECT h FROM mentioned) \
                 AND NOT EXISTS (SELECT 1 FROM users u \
                                  WHERE u.community_id = $1 \
                                    AND strpos(lower(coalesce(u.avatar_url, '')), h) > 0) \
                 AND NOT EXISTS (SELECT 1 FROM communities c \
                                  WHERE c.id = $1 \
-                                   AND strpos(lower(coalesce(c.icon, '')), h) > 0)",
+                                   AND strpos(lower(coalesce(c.icon, '')), h) > 0) \
+              ORDER BY n",
         )
         .bind(community_id.as_uuid())
-        .bind(hashes)
+        .bind(&untagged)
         .fetch_all(&self.pool)
         .await?)
     }

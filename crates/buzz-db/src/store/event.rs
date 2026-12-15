@@ -3166,6 +3166,27 @@ impl Db {
         crate::event::hard_delete_channel_events(&self.pool, community_id, channel_id).await
     }
 
+    /// LOCAL DIVERGENCE: channels soft-deleted at least `older_than` ago. A
+    /// channel delete hard-deletes right after its soft delete, so one still
+    /// here is a delete whose purge failed (see buzz-relay `channel_purge`).
+    pub async fn stuck_channel_deletes(
+        &self,
+        older_than: std::time::Duration,
+    ) -> Result<Vec<(CommunityId, Uuid)>> {
+        let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
+            "SELECT community_id, id FROM channels \
+              WHERE deleted_at IS NOT NULL \
+                AND deleted_at < now() - make_interval(secs => $1)",
+        )
+        .bind(older_than.as_secs_f64())
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(community, id)| (CommunityId::from_uuid(community), id))
+            .collect())
+    }
+
     /// Physically delete every event of `kinds` in a channel and the rows
     /// referencing them, keeping the channel. Returns the destroyed ids.
     pub async fn clear_channel_events(

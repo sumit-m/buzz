@@ -30,6 +30,8 @@ const MAX_FACTS: usize = 16;
 const DOCUMENT_BUDGET_CHARS: usize = 4096;
 const ID_CHARS: usize = 6;
 const _: () = assert!(MAX_FACTS * (MAX_FACT_CHARS + ID_CHARS) <= DOCUMENT_BUDGET_CHARS);
+/// How often a write that lost a race is applied again to the winner.
+const WRITE_ATTEMPTS: usize = 3;
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 struct Fact {
@@ -44,9 +46,15 @@ struct Head {
 }
 
 async fn read_head(client: &BuzzClient, channel_id: &str) -> Result<Head, CliError> {
-    let filter = serde_json::json!({ "kinds": [40101], "#h": [channel_id] });
+    let filter = serde_json::json!({ "kinds": [40101], "#h": [channel_id], "limit": 1 });
     let resp = client.query(&filter).await?;
-    let events: Vec<serde_json::Value> = serde_json::from_str(&resp).unwrap_or_default();
+    // An unreadable reply is not "no facts": treating it as empty would erase
+    // the channel's list on the next write.
+    let events: Vec<serde_json::Value> = serde_json::from_str(&resp).map_err(|e| {
+        CliError::Other(format!(
+            "the relay's facts reply is unreadable ({e}); nothing written"
+        ))
+    })?;
     let Some(event) = events.first() else {
         return Ok(Head {
             event_id: None,
@@ -129,6 +137,33 @@ async fn publish(
     Ok(())
 }
 
+/// Applies `change` to the current head and publishes, then reads it back.
+///
+/// The relay keeps no order between writers: two writes based on the same
+/// head both land, and the newer one drops the other's change. So a write
+/// that doesn't see itself (`landed`) in the head afterwards is applied
+/// again to that head, a few times at most.
+async fn write(
+    client: &BuzzClient,
+    channel_id: &str,
+    change: impl Fn(&mut Vec<Fact>) -> Result<(), CliError>,
+    landed: impl Fn(&[Fact]) -> bool,
+) -> Result<(), CliError> {
+    let mut head = read_head(client, channel_id).await?;
+    for _ in 0..WRITE_ATTEMPTS {
+        let mut facts = head.facts.clone();
+        change(&mut facts)?;
+        publish(client, channel_id, &facts, head.event_id.as_deref()).await?;
+        head = read_head(client, channel_id).await?;
+        if landed(&head.facts) {
+            return Ok(());
+        }
+    }
+    Err(CliError::Other(
+        "the channel's facts kept changing under this write; run it again".into(),
+    ))
+}
+
 pub async fn cmd_get(client: &BuzzClient, channel_id: &str) -> Result<(), CliError> {
     validate_uuid(channel_id)?;
     let head = read_head(client, channel_id).await?;
@@ -169,13 +204,20 @@ pub async fn cmd_add(client: &BuzzClient, channel_id: &str, text: &str) -> Resul
     validate_uuid(channel_id)?;
     let text = text.trim();
     validate_text(text, "fact text")?;
-    let head = read_head(client, channel_id).await?;
-    let mut facts = head.facts;
-    facts.push(Fact {
-        id: new_id(&facts),
-        text: text.to_string(),
-    });
-    publish(client, channel_id, &facts, head.event_id.as_deref()).await
+    let id = new_id(&read_head(client, channel_id).await?.facts);
+    write(
+        client,
+        channel_id,
+        |facts| {
+            facts.push(Fact {
+                id: id.clone(),
+                text: text.to_string(),
+            });
+            Ok(())
+        },
+        |facts| facts.iter().any(|f| f.id == id),
+    )
+    .await
 }
 
 pub async fn cmd_supersede(
@@ -187,31 +229,45 @@ pub async fn cmd_supersede(
     validate_uuid(channel_id)?;
     let text = text.trim();
     validate_text(text, "replacement text")?;
-    let head = read_head(client, channel_id).await?;
-    let mut facts = head.facts;
-    let Some(target) = facts.iter_mut().find(|f| f.id == id) else {
-        return Err(CliError::Usage(format!(
-            "no fact with id '{id}' — run `buzz facts get --channel {channel_id}` for current ids"
-        )));
-    };
-    // The id is kept: superseding is a correction to the same record, so
-    // anything already pointing at it still resolves.
-    target.text = text.to_string();
-    publish(client, channel_id, &facts, head.event_id.as_deref()).await
+    write(
+        client,
+        channel_id,
+        |facts| {
+            let Some(target) = facts.iter_mut().find(|f| f.id == id) else {
+                return Err(no_fact(channel_id, id));
+            };
+            // The id is kept: superseding is a correction to the same record,
+            // so anything already pointing at it still resolves.
+            target.text = text.to_string();
+            Ok(())
+        },
+        |facts| facts.iter().any(|f| f.id == id && f.text == text),
+    )
+    .await
+}
+
+fn no_fact(channel_id: &str, id: &str) -> CliError {
+    CliError::Usage(format!(
+        "no fact with id '{id}' — run `buzz facts get --channel {channel_id}` for current ids"
+    ))
 }
 
 pub async fn cmd_retire(client: &BuzzClient, channel_id: &str, id: &str) -> Result<(), CliError> {
     validate_uuid(channel_id)?;
-    let head = read_head(client, channel_id).await?;
-    let mut facts = head.facts;
-    let before = facts.len();
-    facts.retain(|f| f.id != id);
-    if facts.len() == before {
-        return Err(CliError::Usage(format!(
-            "no fact with id '{id}' — run `buzz facts get --channel {channel_id}` for current ids"
-        )));
-    }
-    publish(client, channel_id, &facts, head.event_id.as_deref()).await
+    write(
+        client,
+        channel_id,
+        |facts| {
+            let before = facts.len();
+            facts.retain(|f| f.id != id);
+            if facts.len() == before {
+                return Err(no_fact(channel_id, id));
+            }
+            Ok(())
+        },
+        |facts| facts.iter().all(|f| f.id != id),
+    )
+    .await
 }
 
 pub async fn dispatch(cmd: crate::FactsCmd, client: &BuzzClient) -> Result<(), CliError> {

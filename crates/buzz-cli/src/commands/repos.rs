@@ -847,20 +847,29 @@ pub async fn cmd_clone_repo(
 
     let root = crate::repos_root::resolve_repos_root(repos_dir)
         .ok_or_else(|| CliError::Other("could not resolve a repository root".to_string()))?;
-    let name = crate::repos_root::local_repo_candidates(repo_id, Some(clone_url))
-        .into_iter()
-        .next()
-        .ok_or_else(|| {
-            CliError::Usage(format!("repository id {repo_id:?} is not a directory name"))
-        })?;
-    let destination = root.join(&name);
-
-    if destination.exists() {
+    if let Some(existing) = crate::repos_root::find_checkout(&root, repo_id, Some(clone_url)) {
         return Err(CliError::Other(format!(
             "{} already exists — work in it rather than cloning again",
-            destination.display()
+            existing.display()
         )));
     }
+    let candidates = crate::repos_root::local_repo_candidates(repo_id, Some(clone_url));
+    if candidates.is_empty() {
+        return Err(CliError::Usage(format!(
+            "repository id {repo_id:?} is not a directory name"
+        )));
+    }
+    // A taken name holds another owner's repository of the same name.
+    let destination = candidates
+        .iter()
+        .map(|name| root.join(name))
+        .find(|path| !path.exists())
+        .ok_or_else(|| {
+            CliError::Other(format!(
+                "every directory name for {repo_id:?} under {} is taken",
+                root.display()
+            ))
+        })?;
     std::fs::create_dir_all(&root).map_err(|error| {
         CliError::Other(format!("could not create {}: {error}", root.display()))
     })?;
@@ -1493,8 +1502,13 @@ mod tests {
     #[test]
     fn compact_projection_reports_an_existing_checkout() {
         let root = tempfile::tempdir().expect("temp root");
-        std::fs::create_dir_all(root.path().join("bee-garden").join(".git"))
-            .expect("fake checkout");
+        let git = root.path().join("bee-garden").join(".git");
+        std::fs::create_dir_all(&git).expect("fake checkout");
+        std::fs::write(
+            git.join("config"),
+            "[remote \"origin\"]\n\turl = http://127.0.0.1:3000/git/owner/bee-garden\n",
+        )
+        .expect("fake origin");
         let event = serde_json::json!({
             "pubkey": OTHER_PK,
             "tags": [

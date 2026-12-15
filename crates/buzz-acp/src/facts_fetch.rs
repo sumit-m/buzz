@@ -309,15 +309,19 @@ pub(crate) fn facts_section_from_query_response(
     ))
 }
 
+/// The relay could not be asked: the query failed or timed out. An answer the
+/// agent cannot use is still an answer, and asking again will not change it.
+#[derive(Debug)]
+pub(crate) struct Unreachable;
+
 /// Fetch the newest facts event for a channel and render its section.
 ///
-/// Called at most once per new channel session; the caller caches the result
-/// and clears it on session invalidation.
+/// `Ok(None)` is an answer with nothing usable in it.
 pub(crate) async fn fetch_facts_section(
     channel_id: Uuid,
     rest: &RestClient,
     mode: FactsRender,
-) -> Option<String> {
+) -> Result<Option<String>, Unreachable> {
     use nostr::{Alphabet, SingleLetterTag};
 
     let h_tag = SingleLetterTag::lowercase(Alphabet::H);
@@ -342,7 +346,7 @@ pub(crate) async fn fetch_facts_section(
                 channel = %channel_id,
                 "facts query failed: {e} — emitting no section"
             );
-            return None;
+            return Err(Unreachable);
         }
         Err(_) => {
             tracing::warn!(
@@ -351,12 +355,23 @@ pub(crate) async fn fetch_facts_section(
                 timeout_ms = FACTS_FETCH_TIMEOUT.as_millis() as u64,
                 "facts fetch timed out — emitting no section"
             );
-            return None;
+            return Err(Unreachable);
         }
     };
 
-    let events = json.as_array()?;
-    facts_section_from_query_response(events, &channel_uuid, mode)
+    let Some(events) = json.as_array() else {
+        tracing::warn!(
+            target: "facts::fetch",
+            channel = %channel_id,
+            "facts query response is not a JSON array — emitting no section"
+        );
+        return Ok(None);
+    };
+    Ok(facts_section_from_query_response(
+        events,
+        &channel_uuid,
+        mode,
+    ))
 }
 
 #[cfg(test)]
@@ -596,5 +611,40 @@ mod tests {
 
         let garbage = vec![facts_event(ch, "not json")];
         assert!(facts_section_from_query_response(&garbage, ch, FactsRender::Birth).is_none());
+    }
+
+    fn rest_client(base_url: String) -> RestClient {
+        RestClient {
+            http: reqwest::Client::new(),
+            base_url,
+            keys: Keys::generate(),
+            auth_tag_json: None,
+        }
+    }
+
+    /// An answer that holds nothing usable is final, not a failure to retry,
+    /// or every later turn re-queries it.
+    #[tokio::test]
+    async fn an_unusable_answer_is_not_a_failure() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let channel = Uuid::new_v4();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let answering = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = vec![0; 8192];
+                let _ = socket.read(&mut request).await;
+                let body = r#"[{"content":"not an event"}]"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        let unread =
+            fetch_facts_section(channel, &rest_client(answering), FactsRender::Refresh).await;
+        assert!(matches!(unread, Ok(None)));
     }
 }

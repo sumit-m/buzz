@@ -13,7 +13,7 @@ use std::io::{self, BufRead, Write};
 use base64::Engine as _;
 use nostr::nips::nip98::{HttpData, HttpMethod};
 use nostr::types::Url;
-use nostr::{EventBuilder, Keys, Tag};
+use nostr::{EventBuilder, Keys, Tag, Timestamp};
 use zeroize::Zeroize;
 
 fn git_config(key: &str) -> Option<String> {
@@ -102,6 +102,11 @@ fn load_auth_tag() -> Result<Option<Tag>, String> {
 /// it for identity — the pubkey comes from the signed event — but Basic
 /// requires something before the colon.
 const BASIC_USERNAME: &str = "nostr";
+
+/// How far ahead a Basic token is signed. The relay accepts a token within
+/// 120 s of its time either way, so one signed 60 s ahead serves a push for
+/// 180 s and still allows 60 s of clock skew.
+const BASIC_AHEAD_SECS: u64 = 60;
 
 #[derive(Default)]
 struct CredRequest {
@@ -245,7 +250,10 @@ pub fn run() -> i32 {
             return 1;
         }
     };
-    let builder = EventBuilder::http_auth(http_data);
+    let mut builder = EventBuilder::http_auth(http_data);
+    if req.basic_offered {
+        builder = builder.custom_created_at(Timestamp::now() + BASIC_AHEAD_SECS);
+    }
     let builder = match auth_tag {
         Some(tag) => builder.tag(tag),
         None => builder,
@@ -280,11 +288,12 @@ pub fn run() -> i32 {
         // natively and attaches it to both the probe and the pack, so the
         // failure disappears.
         //
-        // The token is identical either way — same signed NIP-98 event, same
-        // URL binding, same ±60s window. Only the envelope changes.
+        // The token is the same signed NIP-98 event with the same URL
+        // binding, only signed [`BASIC_AHEAD_SECS`] ahead: git does not ask
+        // again after a 401, so this one token must last the whole push.
         println!("username={BASIC_USERNAME}");
         println!("password={credential}");
-        // Still ephemeral: a 60-second token has no business in a credential
+        // Still ephemeral: a short-lived token has no business in a credential
         // store, and git honours this for username/password too.
         println!("ephemeral=true");
         println!("quit=true");

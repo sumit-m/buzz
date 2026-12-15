@@ -8,6 +8,9 @@
 //! - All list queries have a bounded LIMIT to prevent unbounded scans.
 
 mod deletion;
+// LOCAL DIVERGENCE (sumit-m/buzz): the channel purge deletes the channel's
+// workflows the way a coordinate deletion does.
+pub(crate) use deletion::delete_workflow_with_children;
 pub use deletion::WorkflowDeletionOutcome;
 
 #[cfg(test)]

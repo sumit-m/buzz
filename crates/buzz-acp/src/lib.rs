@@ -512,13 +512,18 @@ fn verified_workflow_owner(
 }
 
 /// LOCAL DIVERGENCE: who an agent's own workflow (a timer or watch) is for:
-/// the first `buzz:workflow-mention` other than the agent. The relay adds
-/// those only for names in the stored template, which the agent wrote, so
-/// text a trigger substitutes can't choose it. Call only once
-/// `verified_workflow_owner` has returned the agent itself.
+/// the first `buzz:workflow-mention` or `buzz:workflow-named` other than the
+/// agent. The relay adds those only for names in the stored template, which
+/// the agent wrote, so text a trigger substitutes can't choose it; it names
+/// the person whose own message fired the watch with the non-waking
+/// `buzz:workflow-named`. Call only once `verified_workflow_owner` has
+/// returned the agent itself.
 fn own_workflow_requester(event: &nostr::Event, agent_pubkey_hex: &str) -> Option<String> {
     event.tags.iter().find_map(|tag| match tag.as_slice() {
-        [name, pubkey] if name == "buzz:workflow-mention" && pubkey != agent_pubkey_hex => {
+        [name, pubkey]
+            if (name == "buzz:workflow-mention" || name == "buzz:workflow-named")
+                && pubkey != agent_pubkey_hex =>
+        {
             Some(pubkey.clone())
         }
         _ => None,
@@ -7566,6 +7571,29 @@ mod workflow_owner_tests {
             .tags(tags)
             .sign_with_keys(signer)
             .expect("signed event")
+    }
+
+    #[test]
+    fn own_watch_fired_by_the_named_person_is_for_them() {
+        let relay = Keys::generate();
+        let agent = Keys::generate().public_key().to_hex();
+        let named = Keys::generate().public_key().to_hex();
+        let event = workflow_event(
+            &relay,
+            Some(&agent),
+            &[&["buzz:workflow", "true"]],
+            &[
+                &["buzz:workflow-mention", agent.as_str()],
+                &["buzz:workflow-named", named.as_str()],
+            ],
+            &[],
+        );
+        let relay_self = relay.public_key().to_hex();
+        assert_eq!(
+            verified_workflow_owner(&event, Some(&relay_self), &agent),
+            Some(agent.clone())
+        );
+        assert_eq!(own_workflow_requester(&event, &agent), Some(named));
     }
 
     #[tokio::test]

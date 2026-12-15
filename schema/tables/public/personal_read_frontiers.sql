@@ -18,3 +18,6 @@ CREATE TABLE personal_read_frontiers (
     engaged_at TIMESTAMPTZ,
     PRIMARY KEY (community_id, actor, channel_id, root_id)
 );
+-- LOCAL DIVERGENCE (sumit-m/buzz): a message purge drops destroyed threads'
+-- frontiers by root; see migrations/20261215193647_purge_lookup_indexes.sql.
+CREATE INDEX idx_personal_read_frontiers_root ON personal_read_frontiers (community_id, root_id);

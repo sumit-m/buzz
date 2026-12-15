@@ -22,7 +22,7 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
@@ -186,6 +186,13 @@ pub struct SessionState {
     /// rather than the content: a canvas is an unbounded document, so the agent
     /// re-reads it with `buzz canvas get` if it decides the change matters.
     pub canvas_refresh_pending: HashSet<Uuid>,
+    /// When this agent last fetched each channel's facts, at session birth or
+    /// for a mid-session refresh. Compared with the pool's change times when
+    /// the agent comes back from a turn: a change that landed while it was
+    /// checked out never reached it.
+    pub facts_fetched_at: HashMap<Uuid, Instant>,
+    /// Same as `facts_fetched_at`, for the canvas.
+    pub canvas_fetched_at: HashMap<Uuid, Instant>,
 }
 
 impl SessionState {
@@ -241,6 +248,8 @@ impl SessionState {
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
+        self.facts_fetched_at.remove(channel_id);
+        self.canvas_fetched_at.remove(channel_id);
         let mut count = 0;
         for scope in scopes {
             if self.invalidate_scope(&scope) {
@@ -265,6 +274,30 @@ impl SessionState {
         self.repos_sections.clear();
         self.facts_refresh_pending.clear();
         self.canvas_refresh_pending.clear();
+        self.facts_fetched_at.clear();
+        self.canvas_fetched_at.clear();
+    }
+
+    /// Flag the facts and canvas changes this agent missed while checked out:
+    /// those newer than its last fetch for a channel it holds a session in.
+    fn catch_up_changes(
+        &mut self,
+        facts_changed_at: &HashMap<Uuid, Instant>,
+        canvas_changed_at: &HashMap<Uuid, Instant>,
+    ) {
+        let missed = |fetched: &HashMap<Uuid, Instant>, channel: &Uuid, changed: &Instant| {
+            fetched.get(channel).is_none_or(|at| at < changed)
+        };
+        for (channel, changed) in facts_changed_at {
+            if missed(&self.facts_fetched_at, channel, changed) {
+                self.mark_facts_changed(channel);
+            }
+        }
+        for (channel, changed) in canvas_changed_at {
+            if missed(&self.canvas_fetched_at, channel, changed) {
+                self.mark_canvas_changed(channel);
+            }
+        }
     }
 
     /// Record that a channel's facts changed under a live session.
@@ -491,6 +524,11 @@ pub struct AgentPool {
     /// `Thread` scopes (the sole variant [`hold_decision`](Self::hold_decision)
     /// stamps).
     held_since: HashMap<SessionScope, tokio::time::Instant>,
+    /// When each channel's facts last changed. Checked-out agents miss the
+    /// change event; [`return_agent`](Self::return_agent) catches them up.
+    facts_changed_at: HashMap<Uuid, Instant>,
+    /// Same as `facts_changed_at`, for the canvas.
+    canvas_changed_at: HashMap<Uuid, Instant>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1082,6 +1120,8 @@ impl AgentPool {
             session_owners: HashMap::new(),
             next_scope_owner_generation: 1,
             held_since: HashMap::new(),
+            facts_changed_at: HashMap::new(),
+            canvas_changed_at: HashMap::new(),
         }
     }
 
@@ -1223,6 +1263,9 @@ impl AgentPool {
             .state
             .scope_owner_generations
             .retain(|scope, _| live_scopes.contains(scope));
+        agent
+            .state
+            .catch_up_changes(&self.facts_changed_at, &self.canvas_changed_at);
         let idx = agent.index;
         if self.agents[idx].is_some() {
             // This is a bug: two tasks returned the same agent index. Log it
@@ -1524,6 +1567,7 @@ impl AgentPool {
     ///
     /// Returns the number of sessions flagged.
     pub fn mark_facts_changed(&mut self, channel_id: Uuid) -> usize {
+        self.facts_changed_at.insert(channel_id, Instant::now());
         let mut count = 0;
         for slot in &mut self.agents {
             if let Some(agent) = slot.as_mut() {
@@ -1540,6 +1584,7 @@ impl AgentPool {
     ///
     /// Returns the number of sessions flagged.
     pub fn mark_canvas_changed(&mut self, channel_id: Uuid) -> usize {
+        self.canvas_changed_at.insert(channel_id, Instant::now());
         let mut count = 0;
         for slot in &mut self.agents {
             if let Some(agent) = slot.as_mut() {
@@ -2896,6 +2941,9 @@ pub async fn run_prompt_task(
         let needs_facts = is_new_channel_session && !agent.state.facts_sections.contains_key(scope);
         let needs_repos = is_new_channel_session && !agent.state.repos_sections.contains_key(scope);
         if is_new_channel_session {
+            let now = Instant::now();
+            agent.state.facts_fetched_at.insert(cid, now);
+            agent.state.canvas_fetched_at.insert(cid, now);
             let (is_dm, resolved_channel, resolved_channel_type) =
                 resolve_new_session_channel_context(resolved_channel_info.as_ref()).await;
             title_channel = resolved_channel;
@@ -3001,6 +3049,10 @@ pub async fn run_prompt_task(
             .facts_refresh_pending
             .contains(&scope.channel_id())
         {
+            agent
+                .state
+                .facts_fetched_at
+                .insert(scope.channel_id(), Instant::now());
             facts_refresh = crate::facts_fetch::fetch_facts_section(
                 scope.channel_id(),
                 &ctx.rest_client,
@@ -3027,6 +3079,10 @@ pub async fn run_prompt_task(
             .canvas_refresh_pending
             .contains(&scope.channel_id())
         {
+            agent
+                .state
+                .canvas_fetched_at
+                .insert(scope.channel_id(), Instant::now());
             let (is_dm, _, _) =
                 resolve_new_session_channel_context(resolved_channel_info.as_ref()).await;
             if is_dm {
@@ -6451,6 +6507,40 @@ pub(crate) mod tests {
         assert!(
             state.canvas_refresh_pending.contains(&ch),
             "an undelivered canvas notice must outlive the turn"
+        );
+    }
+
+    /// A change that lands while the agent is mid-turn never reaches it: the
+    /// agent is checked out of the pool. It is caught up on return, once, and
+    /// only for changes newer than what it last fetched.
+    #[test]
+    fn changes_missed_mid_turn_are_caught_up_on_return() {
+        let mut state = SessionState::default();
+        let ch = Uuid::new_v4();
+        state.sessions.insert(
+            SessionScope::Conversation { channel_id: ch },
+            "sess-1".to_string(),
+        );
+        let fetched = Instant::now();
+        state.facts_fetched_at.insert(ch, fetched);
+        state.canvas_fetched_at.insert(ch, fetched);
+        let changed = HashMap::from([(ch, fetched + Duration::from_secs(1))]);
+
+        state.catch_up_changes(&changed, &changed);
+        assert!(state.facts_refresh_pending.contains(&ch));
+        assert!(state.canvas_refresh_pending.contains(&ch));
+
+        state.mark_refresh_delivered(&ch, true, true);
+        state
+            .facts_fetched_at
+            .insert(ch, fetched + Duration::from_secs(2));
+        state
+            .canvas_fetched_at
+            .insert(ch, fetched + Duration::from_secs(2));
+        state.catch_up_changes(&changed, &changed);
+        assert!(
+            state.facts_refresh_pending.is_empty() && state.canvas_refresh_pending.is_empty(),
+            "a change already fetched must not be delivered again"
         );
     }
 

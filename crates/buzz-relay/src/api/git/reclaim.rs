@@ -141,29 +141,50 @@ pub async fn reconcile_to_manifest(
     Ok(reclaimed)
 }
 
-/// Delete every object the repo owns.
+/// Listing rounds a delete makes before it reports the prefix as not empty.
+const DELETE_ROUNDS: usize = 3;
+
+/// Delete every object the repo owns: the pointer first, so a half-done
+/// delete leaves no repository a later write could build on, then whatever
+/// a listing finds, until a listing comes back empty. A pointer written by a
+/// land that committed just before the delete is picked up by the next round.
 ///
 /// No live set and no time floor: the caller has established that the
 /// repository is gone, so there is nothing left to protect. Deleting an
 /// already-deleted key is a no-op, which is what makes a partially completed
-/// delete safe to re-run.
+/// delete safe to re-run. The pointer is not counted in what was freed.
 pub async fn delete_repo_objects(
     store: &GitStore,
     scope: &RepoScope,
 ) -> Result<Reclaimed, super::store::StoreError> {
-    let listed = store
-        .list_prefix(&scope.key_prefix(), MAX_REPO_OBJECTS)
-        .await?;
+    store.delete_object(&scope.pointer_key()).await?;
     let mut reclaimed = Reclaimed::default();
-    for object in listed {
-        if !scope.contains(&object.key) {
-            continue;
+    for _ in 0..DELETE_ROUNDS {
+        let listed = store
+            .list_prefix(&scope.key_prefix(), MAX_REPO_OBJECTS)
+            .await?;
+        let owned: Vec<_> = listed
+            .into_iter()
+            .filter(|object| scope.contains(&object.key))
+            .collect();
+        if owned.is_empty() {
+            return Ok(reclaimed);
         }
-        store.delete_object(&object.key).await?;
-        reclaimed.objects += 1;
-        reclaimed.bytes = reclaimed.bytes.saturating_add(object.size);
+        for object in owned {
+            store.delete_object(&object.key).await?;
+            reclaimed.objects += 1;
+            reclaimed.bytes = reclaimed.bytes.saturating_add(object.size);
+        }
     }
-    Ok(reclaimed)
+    Err(super::store::StoreError::Backend(
+        s3::error::S3Error::HttpFailWithBody(
+            409,
+            format!(
+                "prefix {} still holds objects after {DELETE_ROUNDS} rounds",
+                scope.key_prefix()
+            ),
+        ),
+    ))
 }
 
 #[cfg(test)]
@@ -366,7 +387,10 @@ mod tests {
         let first = delete_repo_objects(&store, &scope)
             .await
             .expect("first delete");
-        assert_eq!(first.objects, 3, "pointer plus both packs");
+        assert_eq!(
+            first.objects, 2,
+            "both packs; the pointer goes first, uncounted"
+        );
         assert!(
             store
                 .list_prefix(&scope.key_prefix(), 100)

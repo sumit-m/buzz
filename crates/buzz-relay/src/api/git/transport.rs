@@ -1705,14 +1705,20 @@ fn receive_pack_git_config(hooks_dir: String) -> Vec<(&'static str, String)> {
 /// LOCAL DIVERGENCE: partial clones (`--filter=blob:none`) let a client
 /// commit new files without downloading the existing ones, and fetch a single
 /// file by id afterwards. Both only reach objects reachable from the
-/// advertised refs, which the reader may already clone in full.
-fn upload_pack_git_config() -> [(&'static str, &'static str); 5] {
+/// advertised refs, which the reader may already clone in full. Only
+/// `blob:none` is accepted: other filters (`sparse:oid`, deep `tree:<n>`)
+/// make the relay do work no client of ours asks for.
+fn upload_pack_git_config() -> [(&'static str, &'static str); 9] {
     [
-        ("GIT_CONFIG_COUNT", "2"),
+        ("GIT_CONFIG_COUNT", "4"),
         ("GIT_CONFIG_KEY_0", "uploadpack.allowFilter"),
         ("GIT_CONFIG_VALUE_0", "true"),
         ("GIT_CONFIG_KEY_1", "uploadpack.allowReachableSHA1InWant"),
         ("GIT_CONFIG_VALUE_1", "true"),
+        ("GIT_CONFIG_KEY_2", "uploadpackfilter.allow"),
+        ("GIT_CONFIG_VALUE_2", "false"),
+        ("GIT_CONFIG_KEY_3", "uploadpackfilter.blob:none.allow"),
+        ("GIT_CONFIG_VALUE_3", "true"),
     ]
 }
 
@@ -5326,6 +5332,14 @@ mod track_c_tests {
                 "{name}"
             );
         }
+        // Only blob:none: a filter that makes the relay walk trees is refused.
+        let refused = std::process::Command::new("git")
+            .current_dir(root.path())
+            .args(["-c", "protocol.version=0", "clone", "-q", "--filter=tree:0"])
+            .args(["--upload-pack", &configured, &url, "trees"])
+            .output()
+            .expect("run git");
+        assert!(!refused.status.success(), "a tree:0 filter is refused");
 
         let partial = root.path().join("partial");
         git(

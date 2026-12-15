@@ -46,26 +46,72 @@ pub fn resolve_repos_root(explicit: Option<&str>) -> Option<PathBuf> {
 /// because that is what a person reads in a file manager, with the announcement
 /// d-tag as the fallback. Keep the order — a clone lands in the first free name,
 /// so a lookup that disagrees reports "not cloned" for a checkout that exists.
+/// Last, the name with the owner's first 8 characters, for when another
+/// owner's repository of the same name holds the others.
 pub fn local_repo_candidates(dtag: &str, clone_url: Option<&str>) -> Vec<String> {
+    let from_url = clone_url.and_then(clone_url_repo_name);
+    let from_dtag = sanitize_component(dtag);
+    let owned = from_url
+        .clone()
+        .or_else(|| from_dtag.clone())
+        .zip(clone_url.and_then(git_path))
+        .and_then(|(name, (owner, _))| {
+            sanitize_component(&format!("{name}-{}", &owner[..owner.len().min(8)]))
+        });
     let mut candidates: Vec<String> = Vec::new();
-    let mut push = |value: Option<String>| {
-        if let Some(value) = value {
-            if !candidates.contains(&value) {
-                candidates.push(value);
-            }
+    for value in [from_url, from_dtag, owned].into_iter().flatten() {
+        if !candidates.contains(&value) {
+            candidates.push(value);
         }
-    };
-    push(clone_url.and_then(clone_url_repo_name));
-    push(sanitize_component(dtag));
+    }
     candidates
 }
 
-/// The existing checkout for a repository, if there is one.
+/// The existing checkout for a repository, if there is one: a candidate
+/// directory cloned from this repository, not another owner's of the same
+/// name.
 pub fn find_checkout(root: &Path, dtag: &str, clone_url: Option<&str>) -> Option<PathBuf> {
     local_repo_candidates(dtag, clone_url)
         .into_iter()
         .map(|name| root.join(name))
-        .find(|candidate| candidate.join(".git").exists())
+        .find(|candidate| candidate.join(".git").exists() && is_checkout_of(candidate, clone_url))
+}
+
+/// Whether `checkout` was cloned from `clone_url`: the same `<owner>/<id>`
+/// after `/git/`, since the relay's host can be spelled differently (loopback,
+/// scheme). A URL without that path can't be told apart, so any checkout
+/// counts, as before.
+fn is_checkout_of(checkout: &Path, clone_url: Option<&str>) -> bool {
+    let Some(wanted) = clone_url.and_then(git_path) else {
+        return true;
+    };
+    origin_of(checkout)
+        .and_then(|origin| git_path(&origin))
+        .is_some_and(|have| have == wanted)
+}
+
+/// The `origin` remote's URL, read from the checkout's own config file.
+fn origin_of(checkout: &Path) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .arg("config")
+        .arg("--file")
+        .arg(checkout.join(".git").join("config"))
+        .args(["--get", "remote.origin.url"])
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// The `(owner, id)` a relay clone URL ends in: `…/git/<owner>/<id>[.git]`.
+fn git_path(url: &str) -> Option<(String, String)> {
+    let (_, tail) = url.trim_end_matches('/').rsplit_once("/git/")?;
+    let (owner, id) = tail.split_once('/')?;
+    let id = id.strip_suffix(".git").unwrap_or(id);
+    (!owner.is_empty() && !id.is_empty() && !id.contains('/'))
+        .then(|| (owner.to_ascii_lowercase(), id.to_string()))
 }
 
 fn clone_url_repo_name(clone_url: &str) -> Option<String> {
@@ -92,7 +138,8 @@ fn sanitize_component(value: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        clone_url_repo_name, local_repo_candidates, resolve_repos_root, sanitize_component,
+        clone_url_repo_name, find_checkout, local_repo_candidates, resolve_repos_root,
+        sanitize_component,
     };
 
     #[test]
@@ -127,14 +174,17 @@ mod tests {
     #[test]
     fn candidates_lead_with_the_clone_url_name() {
         let candidates =
-            local_repo_candidates("some-dtag", Some("http://host/git/owner/bee-garden"));
-        assert_eq!(candidates, vec!["bee-garden", "some-dtag"]);
+            local_repo_candidates("some-dtag", Some("http://host/git/0123456789ab/bee-garden"));
+        assert_eq!(
+            candidates,
+            vec!["bee-garden", "some-dtag", "bee-garden-01234567"]
+        );
     }
 
     #[test]
     fn candidates_do_not_repeat_a_matching_name() {
         let candidates = local_repo_candidates("bee-garden", Some("http://host/git/o/bee-garden"));
-        assert_eq!(candidates, vec!["bee-garden"]);
+        assert_eq!(candidates, vec!["bee-garden", "bee-garden-o"]);
     }
 
     #[test]
@@ -143,5 +193,34 @@ mod tests {
             assert_eq!(sanitize_component(bad), None, "{bad} must not be a name");
         }
         assert!(local_repo_candidates("..", Some("http://host/git/o/..")).is_empty());
+    }
+
+    /// Two owners' repositories of one name: each finds its own checkout, and
+    /// neither takes the other's.
+    #[test]
+    fn a_checkout_is_found_by_its_origin_not_its_name() {
+        let root = tempfile::tempdir().expect("root");
+        let clone = |dir: &str, origin: &str| {
+            let git = root.path().join(dir).join(".git");
+            std::fs::create_dir_all(&git).expect("git dir");
+            std::fs::write(
+                git.join("config"),
+                format!("[remote \"origin\"]\n\turl = {origin}\n"),
+            )
+            .expect("config");
+        };
+        clone("notes", "http://127.0.0.1:3000/git/aaaa/notes");
+        clone("notes-bbbbbbbb", "http://127.0.0.1:3000/git/bbbbbbbb/notes");
+
+        let found = |owner: &str| {
+            find_checkout(
+                root.path(),
+                "notes",
+                Some(&format!("https://relay.example/git/{owner}/notes")),
+            )
+        };
+        assert_eq!(found("aaaa"), Some(root.path().join("notes")));
+        assert_eq!(found("bbbbbbbb"), Some(root.path().join("notes-bbbbbbbb")));
+        assert_eq!(found("cccc"), None);
     }
 }

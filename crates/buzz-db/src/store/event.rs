@@ -2018,18 +2018,9 @@ pub async fn purge_deleted_event(
         .await?;
     }
 
-    // `reactions` is hit on both columns: `event_id` when a destroyed event was
-    // reacted to, `reaction_event_id` when it was itself the kind:7.
-    for statement in [
-        "DELETE FROM event_mentions WHERE community_id = $1 AND event_id = ANY($2)",
-        "DELETE FROM reactions WHERE community_id = $1 \
-         AND (event_id = ANY($2) OR reaction_event_id = ANY($2))",
-        "DELETE FROM thread_metadata WHERE community_id = $1 AND event_id = ANY($2)",
-        "DELETE FROM push_wake_outbox WHERE community_id = $1 AND event_id = ANY($2)",
-        "DELETE FROM push_match_queue WHERE community_id = $1 AND event_id = ANY($2)",
-    ]
-    .into_iter()
-    .chain(DESTROYED_EVENT_DEPENDENTS)
+    for statement in PURGED_EVENT_DEPENDENTS
+        .into_iter()
+        .chain(DESTROYED_EVENT_DEPENDENTS)
     {
         // scope-lint: manual: every statement in the list filters community_id = $1
         sqlx::query(statement)
@@ -2047,6 +2038,42 @@ pub async fn purge_deleted_event(
         pin_lists: Vec::new(),
     })
 }
+
+/// Rows keyed by a purged or cleared event (`$2`, the destroyed ids).
+/// `reactions` is hit on both columns: `event_id` when a destroyed event was
+/// reacted to, `reaction_event_id` when it was itself the kind:7.
+const PURGED_EVENT_DEPENDENTS: [&str; 5] = [
+    "DELETE FROM event_mentions WHERE community_id = $1 AND event_id = ANY($2)",
+    "DELETE FROM reactions WHERE community_id = $1 \
+     AND (event_id = ANY($2) OR reaction_event_id = ANY($2))",
+    "DELETE FROM thread_metadata WHERE community_id = $1 AND event_id = ANY($2)",
+    "DELETE FROM push_wake_outbox WHERE community_id = $1 AND event_id = ANY($2)",
+    "DELETE FROM push_match_queue WHERE community_id = $1 AND event_id = ANY($2)",
+];
+
+/// Rows keyed by a deleted channel's events (`$2`, the destroyed ids); its
+/// `thread_metadata` goes by channel in [`DELETED_CHANNEL_ROWS`].
+const DELETED_CHANNEL_EVENT_DEPENDENTS: [&str; 5] = [
+    "DELETE FROM event_mentions WHERE community_id = $1 AND event_id = ANY($2)",
+    "DELETE FROM reactions WHERE community_id = $1 \
+     AND (event_id = ANY($2) OR reaction_event_id = ANY($2))",
+    "DELETE FROM push_wake_outbox WHERE community_id = $1 AND event_id = ANY($2)",
+    "DELETE FROM push_match_queue WHERE community_id = $1 AND event_id = ANY($2)",
+    "DELETE FROM artifact_revisions WHERE community_id = $1 AND event_id = ANY($2)",
+];
+
+/// Rows keyed by a deleted channel (`$2`, its id). Its workflows go through
+/// upstream's `delete_workflow_with_children`, and its own row stays, emptied.
+const DELETED_CHANNEL_ROWS: [&str; 7] = [
+    "DELETE FROM thread_metadata WHERE community_id = $1 AND channel_id = $2",
+    "DELETE FROM channel_members WHERE community_id = $1 AND channel_id = $2",
+    "DELETE FROM personal_read_frontiers WHERE community_id = $1 AND channel_id = $2",
+    "DELETE FROM thread_heads WHERE community_id = $1 AND channel_id = $2",
+    "DELETE FROM channel_heads WHERE community_id = $1 AND channel_id = $2",
+    "DELETE FROM artifact_revisions WHERE community_id = $1 AND artifact_id IN \
+     (SELECT artifact_id FROM artifact_heads WHERE community_id = $1 AND channel_id = $2)",
+    "DELETE FROM artifact_heads WHERE community_id = $1 AND channel_id = $2",
+];
 
 /// LOCAL DIVERGENCE: rows that name destroyed events (`$2`) without being
 /// keyed by them, which every purge clears. The activity heads' cached text
@@ -2167,16 +2194,9 @@ pub async fn hard_delete_channel_events(
     let destroyed = events + notifications.len() as u64;
     doomed.extend(notifications);
 
-    for statement in [
-        "DELETE FROM event_mentions WHERE community_id = $1 AND event_id = ANY($2)",
-        "DELETE FROM reactions WHERE community_id = $1 \
-         AND (event_id = ANY($2) OR reaction_event_id = ANY($2))",
-        "DELETE FROM push_wake_outbox WHERE community_id = $1 AND event_id = ANY($2)",
-        "DELETE FROM push_match_queue WHERE community_id = $1 AND event_id = ANY($2)",
-        "DELETE FROM artifact_revisions WHERE community_id = $1 AND event_id = ANY($2)",
-    ]
-    .into_iter()
-    .chain(DESTROYED_EVENT_DEPENDENTS)
+    for statement in DELETED_CHANNEL_EVENT_DEPENDENTS
+        .into_iter()
+        .chain(DESTROYED_EVENT_DEPENDENTS)
     {
         // scope-lint: manual: every statement in the list filters community_id = $1
         sqlx::query(statement)
@@ -2186,16 +2206,7 @@ pub async fn hard_delete_channel_events(
             .await?;
     }
 
-    for statement in [
-        "DELETE FROM thread_metadata WHERE community_id = $1 AND channel_id = $2",
-        "DELETE FROM channel_members WHERE community_id = $1 AND channel_id = $2",
-        "DELETE FROM personal_read_frontiers WHERE community_id = $1 AND channel_id = $2",
-        "DELETE FROM thread_heads WHERE community_id = $1 AND channel_id = $2",
-        "DELETE FROM channel_heads WHERE community_id = $1 AND channel_id = $2",
-        "DELETE FROM artifact_revisions WHERE community_id = $1 AND artifact_id IN \
-         (SELECT artifact_id FROM artifact_heads WHERE community_id = $1 AND channel_id = $2)",
-        "DELETE FROM artifact_heads WHERE community_id = $1 AND channel_id = $2",
-    ] {
+    for statement in DELETED_CHANNEL_ROWS {
         // scope-lint: manual: every statement in the list filters community_id = $1
         sqlx::query(statement)
             .bind(community_id.as_uuid())
@@ -2299,16 +2310,9 @@ pub async fn clear_channel_events(
     media.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
     media.dedup_by(|later, kept| later.0 == kept.0);
 
-    for statement in [
-        "DELETE FROM event_mentions WHERE community_id = $1 AND event_id = ANY($2)",
-        "DELETE FROM reactions WHERE community_id = $1 \
-         AND (event_id = ANY($2) OR reaction_event_id = ANY($2))",
-        "DELETE FROM thread_metadata WHERE community_id = $1 AND event_id = ANY($2)",
-        "DELETE FROM push_wake_outbox WHERE community_id = $1 AND event_id = ANY($2)",
-        "DELETE FROM push_match_queue WHERE community_id = $1 AND event_id = ANY($2)",
-    ]
-    .into_iter()
-    .chain(DESTROYED_EVENT_DEPENDENTS)
+    for statement in PURGED_EVENT_DEPENDENTS
+        .into_iter()
+        .chain(DESTROYED_EVENT_DEPENDENTS)
     {
         // scope-lint: manual: every statement in the list filters community_id = $1
         sqlx::query(statement)
@@ -9047,3 +9051,7 @@ mod postgres_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "event_purge_schema_tests.rs"]
+mod purge_schema_tests;

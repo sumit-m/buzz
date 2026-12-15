@@ -322,9 +322,21 @@ pub async fn cmd_list_repos(
         crate::OutputFormat::Compact => {
             let events: Vec<serde_json::Value> = serde_json::from_str(&resp).unwrap_or_default();
             let root = crate::repos_root::resolve_repos_root(repos_dir);
+            let heads = head_branches(client, &events).await;
             let compact: Vec<serde_json::Value> = events
                 .iter()
-                .filter_map(|event| compact_repo(event, root.as_deref(), client.relay_url()))
+                .filter_map(|event| {
+                    let id = event.get("tags")?.as_array()?.iter().find_map(|tag| {
+                        let parts = tag.as_array()?;
+                        (parts.first()?.as_str()? == "d").then(|| parts.get(1)?.as_str())?
+                    })?;
+                    compact_repo(
+                        event,
+                        root.as_deref(),
+                        client.relay_url(),
+                        heads.get(id).map(String::as_str),
+                    )
+                })
                 .collect();
             serde_json::to_string(&compact).unwrap_or_default()
         }
@@ -401,6 +413,62 @@ fn build_repo_list_filter(
     Ok(filter)
 }
 
+/// LOCAL DIVERGENCE: each listed repository's default branch, from the HEAD
+/// of the relay's kind:30618 for it (names are unique in a community, and
+/// only the relay's own event counts). Empty when the relay names no key or
+/// the read fails; the listing then falls back to `main`.
+async fn head_branches(
+    client: &BuzzClient,
+    events: &[serde_json::Value],
+) -> std::collections::HashMap<String, String> {
+    let ids: Vec<&str> = events
+        .iter()
+        .filter_map(|event| {
+            event.get("tags")?.as_array()?.iter().find_map(|tag| {
+                let parts = tag.as_array()?;
+                (parts.first()?.as_str()? == "d").then(|| parts.get(1)?.as_str())?
+            })
+        })
+        .collect();
+    let mut heads = std::collections::HashMap::new();
+    let Some(relay) = (if ids.is_empty() {
+        None
+    } else {
+        relay_self(client).await
+    }) else {
+        return heads;
+    };
+    let filter = serde_json::json!({
+        "kinds": [KIND_GIT_REPO_STATE],
+        "authors": [relay],
+        "#d": ids,
+        "limit": ids.len() * 2,
+    });
+    let Ok(events) = client
+        .query(&filter)
+        .await
+        .and_then(|raw| parse_events(&raw))
+    else {
+        return heads;
+    };
+    let mut newest = std::collections::HashMap::new();
+    for event in events {
+        let Some(id) = first_tag_value(&event, "d") else {
+            continue;
+        };
+        let Some(branch) =
+            first_tag_value(&event, "HEAD").and_then(|head| head.strip_prefix("ref: refs/heads/"))
+        else {
+            continue;
+        };
+        if newest.get(id).is_none_or(|at| *at < event.created_at) {
+            newest.insert(id.to_string(), event.created_at);
+            heads.insert(id.to_string(), branch.to_string());
+        }
+    }
+    heads
+}
+
 /// Project one kind:30617 announcement to the fields an agent needs to act:
 /// what to call it, how to address it, where to clone it from, and which branch.
 ///
@@ -411,6 +479,7 @@ fn compact_repo(
     event: &serde_json::Value,
     repos_root: Option<&std::path::Path>,
     relay_url: &str,
+    head: Option<&str>,
 ) -> Option<serde_json::Value> {
     let tags = event.get("tags")?.as_array()?;
     let tag_value = |name: &str| -> Option<String> {
@@ -446,9 +515,11 @@ fn compact_repo(
         "coordinate": format!("30617:{owner}:{id}"),
         "owner": owner,
         "clone": clone_url,
-        // NIP-34 leaves the default branch out of the announcement; Buzz mirrors
-        // Desktop's read model, which falls back to `main`.
-        "branch": tag_value("default-branch").unwrap_or_else(|| "main".to_string()),
+        // NIP-34 leaves the default branch out of the announcement: the
+        // relay's HEAD names it, else Desktop's read model's `main`.
+        "branch": tag_value("default-branch")
+            .or_else(|| head.map(str::to_string))
+            .unwrap_or_else(|| "main".to_string()),
         "channel": tag_value("buzz-channel"),
         "checkout": checkout,
     }))
@@ -1402,7 +1473,7 @@ mod tests {
                 ["buzz-channel", CHANNEL],
             ],
         });
-        let compact = compact_repo(&event, None, RELAY).expect("projection");
+        let compact = compact_repo(&event, None, RELAY, None).expect("projection");
         assert_eq!(compact["id"], serde_json::json!("bee-garden"));
         assert_eq!(
             compact["coordinate"],
@@ -1424,8 +1495,13 @@ mod tests {
             "pubkey": OTHER_PK,
             "tags": [["d", "repo"], ["default-branch", "trunk"]],
         });
-        let compact = compact_repo(&event, None, RELAY).expect("projection");
+        let compact = compact_repo(&event, None, RELAY, None).expect("projection");
         assert_eq!(compact["branch"], serde_json::json!("trunk"));
+
+        // Without one, the relay's HEAD names it.
+        let bare = serde_json::json!({ "pubkey": OTHER_PK, "tags": [["d", "repo"]] });
+        let compact = compact_repo(&bare, None, RELAY, Some("develop")).expect("projection");
+        assert_eq!(compact["branch"], serde_json::json!("develop"));
     }
 
     /// An announcement with no `d` tag is malformed; skip it rather than
@@ -1433,7 +1509,7 @@ mod tests {
     #[test]
     fn compact_projection_skips_an_unaddressable_announcement() {
         let event = serde_json::json!({ "pubkey": OTHER_PK, "tags": [["name", "no d tag"]] });
-        assert!(compact_repo(&event, None, RELAY).is_none());
+        assert!(compact_repo(&event, None, RELAY, None).is_none());
     }
 
     /// An unscoped empty listing is the one result that lies: it means "you
@@ -1464,7 +1540,7 @@ mod tests {
             "pubkey": OTHER_PK,
             "tags": [["d", "bee-garden"], ["buzz-channel", CHANNEL]],
         });
-        let compact = compact_repo(&event, None, RELAY).expect("projection");
+        let compact = compact_repo(&event, None, RELAY, None).expect("projection");
         assert_eq!(
             compact["clone"],
             serde_json::json!(format!("{RELAY}/git/{OTHER_PK}/bee-garden"))
@@ -1528,7 +1604,7 @@ mod tests {
             ],
         });
 
-        let cloned = compact_repo(&event, Some(root.path()), RELAY).expect("projection");
+        let cloned = compact_repo(&event, Some(root.path()), RELAY, None).expect("projection");
         assert!(
             cloned["checkout"]
                 .as_str()
@@ -1540,7 +1616,7 @@ mod tests {
             "pubkey": OTHER_PK,
             "tags": [["d", "not-cloned"]],
         });
-        let absent = compact_repo(&absent, Some(root.path()), RELAY).expect("projection");
+        let absent = compact_repo(&absent, Some(root.path()), RELAY, None).expect("projection");
         assert!(
             absent["checkout"].is_null(),
             "a repository with no checkout must report null"

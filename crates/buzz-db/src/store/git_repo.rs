@@ -226,34 +226,35 @@ pub async fn release_repo_name(
     Ok(result.rows_affected())
 }
 
-/// LOCAL DIVERGENCE (sumit-m/buzz): free the name of a repository that is
-/// being deleted for good, landed state and all ([`release_repo_name`] only
-/// rolls back an announce that never landed). Waits for any land holding the
-/// row, so a land and the delete never interleave. Scoped to `owner_pubkey`,
-/// so it never frees a name a different owner holds. Returns the rows removed.
-pub async fn purge_repo_name(
-    pool: &PgPool,
-    community: CommunityId,
-    repo_id: &str,
-    owner_pubkey: &str,
-) -> Result<u64> {
-    let mut tx = crate::begin_community_write_transaction(
-        pool,
-        community,
-        crate::observability::WriterOperation::Authorization,
-    )
-    .await?;
-    let result = sqlx::query(
-        "DELETE FROM git_repo_names \
-         WHERE community_id = $1 AND repo_id = $2 AND owner_pubkey = $3",
+/// LOCAL DIVERGENCE (sumit-m/buzz): what [`Db::begin_repo_delete`] left to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepoDeleteStart {
+    /// Nothing matched: a replayed tombstone, or no such repository.
+    Nothing,
+    /// The events are gone and the name row is marked: delete the objects,
+    /// then call [`Db::finish_repo_delete`].
+    Marked,
+    /// The events are gone, but another owner holds the name now, so the
+    /// row is not this delete's to mark or remove.
+    Unmarked,
+}
+
+/// Year 9999: later than any kind:30618 a land can stamp.
+const END_OF_TIME_SECS: i64 = 253_402_300_799;
+
+/// LOCAL DIVERGENCE (sumit-m/buzz): whether a repository delete has marked
+/// the name row (see [`Db::begin_repo_delete`]).
+async fn being_deleted(tx: &mut CommunityTx, repo_id: &str) -> Result<bool> {
+    let community = tx.community();
+    let deleting: Option<bool> = sqlx::query_scalar(
+        "SELECT deleting_at IS NOT NULL FROM git_repo_names \
+         WHERE community_id = $1 AND repo_id = $2",
     )
     .bind(community.as_uuid())
     .bind(repo_id)
-    .bind(owner_pubkey)
-    .execute(tx.conn())
+    .fetch_optional(tx.conn())
     .await?;
-    tx.commit().await?;
-    Ok(result.rows_affected())
+    Ok(deleting.unwrap_or(false))
 }
 
 /// A stored kind:30617.
@@ -302,6 +303,14 @@ impl Db {
             )));
         }
         let reserved = reservation == ReserveOutcome::Reserved;
+        // LOCAL DIVERGENCE (sumit-m/buzz): a name whose repository is being
+        // deleted takes no announcement until the delete finishes. The row is
+        // locked, so this waits for a delete's first transaction to commit.
+        if !reserved && being_deleted(&mut tx, repo_id).await? {
+            return Err(DbError::GitAnnouncementRejected(format!(
+                "repository '{repo_id}' is being deleted; try again shortly"
+            )));
+        }
         if reserved {
             // Serialize fresh names for the same owner, counting our row last.
             sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
@@ -438,17 +447,174 @@ impl Db {
         release_repo_name(&self.pool, community, repo_id, owner_pubkey).await
     }
 
-    /// LOCAL DIVERGENCE (sumit-m/buzz): see [`purge_repo_name`].
+    /// LOCAL DIVERGENCE (sumit-m/buzz): start deleting the repository
+    /// `owner`/`repo_id` for a tombstone signed at `tombstone_at`, in one
+    /// transaction: lock the name row (taking a free name), soft-delete the
+    /// announcement at or before the tombstone, the relay-signed kind:30618
+    /// at any time, and the `satellites` naming the repository, revoke its
+    /// grants, and mark the row. The row lock waits for lands in flight; once
+    /// the announcement is gone new lands and reads are refused, and the mark
+    /// refuses announcements, so nothing writes the objects until
+    /// [`Db::finish_repo_delete`].
     ///
-    /// Scope: [`Scope::Home`].
-    pub async fn purge_repo_name(
+    /// A tombstone that matches no announcement does nothing, unless the row
+    /// is already marked for this owner: then the earlier delete is resumed.
+    pub async fn begin_repo_delete(
         &self,
-        scope: Scope,
+        community: CommunityId,
+        owner: &str,
         repo_id: &str,
-        owner_pubkey: &str,
+        tombstone_at: i64,
+        relay: &[u8],
+        satellites: &[i32],
+    ) -> Result<RepoDeleteStart> {
+        use crate::event::{remove_coordinate_versions_in_tx, CoordinateRemoval};
+        let tombstone = chrono::DateTime::from_timestamp(tombstone_at, 0)
+            .ok_or(DbError::InvalidTimestamp(tombstone_at))?;
+        let end_of_time =
+            chrono::DateTime::from_timestamp(END_OF_TIME_SECS, 0).expect("year 9999 is valid");
+        let owner_bytes = hex::decode(owner)
+            .map_err(|_| DbError::InvalidData("invalid repository owner".into()))?;
+        let mut tx = self
+            .begin_event_write_transaction(crate::WriteScope::Community(community))
+            .await?;
+        crate::governance::fence_community_shared(&mut tx, community).await?;
+        sqlx::query(
+            "INSERT INTO git_repo_names (community_id, repo_id, owner_pubkey) \
+             VALUES ($1, $2, $3) ON CONFLICT (community_id, repo_id) DO NOTHING",
+        )
+        .bind(community.as_uuid())
+        .bind(repo_id)
+        .bind(owner)
+        .execute(tx.conn())
+        .await?;
+        let row = sqlx::query(
+            "SELECT owner_pubkey, deleting_at IS NOT NULL AS deleting FROM git_repo_names \
+             WHERE community_id = $1 AND repo_id = $2 FOR UPDATE",
+        )
+        .bind(community.as_uuid())
+        .bind(repo_id)
+        .fetch_one(tx.conn())
+        .await?;
+        let ours = row.try_get::<String, _>("owner_pubkey")? == owner;
+        let deleting: bool = row.try_get("deleting")?;
+
+        let announced = remove_coordinate_versions_in_tx(
+            &mut tx,
+            buzz_core::kind::KIND_GIT_REPO_ANNOUNCEMENT as i32,
+            &owner_bytes,
+            repo_id,
+            tombstone,
+            CoordinateRemoval::Deletion,
+        )
+        .await?;
+        if !announced {
+            tx.rollback().await?;
+            return Ok(if ours && deleting {
+                RepoDeleteStart::Marked
+            } else {
+                RepoDeleteStart::Nothing
+            });
+        }
+        remove_coordinate_versions_in_tx(
+            &mut tx,
+            buzz_core::kind::KIND_GIT_REPO_STATE as i32,
+            relay,
+            repo_id,
+            end_of_time,
+            CoordinateRemoval::Deletion,
+        )
+        .await?;
+        sqlx::query(
+            "UPDATE events SET deleted_at = NOW() \
+             WHERE community_id = $1 AND kind = ANY($2) AND deleted_at IS NULL \
+             AND tags @> jsonb_build_array(jsonb_build_array('a', $3::text))",
+        )
+        .bind(community.as_uuid())
+        .bind(satellites)
+        .bind(format!(
+            "{}:{owner}:{repo_id}",
+            buzz_core::kind::KIND_GIT_REPO_ANNOUNCEMENT
+        ))
+        .execute(tx.conn())
+        .await?;
+        sqlx::query(
+            "UPDATE git_grants SET revoked_at = clock_timestamp(), revoked_by = $4 \
+             WHERE community_id = $1 AND repo_owner = $2 AND repo_id = $3 \
+               AND revoked_at IS NULL",
+        )
+        .bind(community.as_uuid())
+        .bind(owner)
+        .bind(repo_id)
+        .bind(&owner_bytes)
+        .execute(tx.conn())
+        .await?;
+        if ours {
+            sqlx::query(
+                "UPDATE git_repo_names SET deleting_at = clock_timestamp() \
+                 WHERE community_id = $1 AND repo_id = $2 AND deleting_at IS NULL",
+            )
+            .bind(community.as_uuid())
+            .bind(repo_id)
+            .execute(tx.conn())
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(if ours {
+            RepoDeleteStart::Marked
+        } else {
+            RepoDeleteStart::Unmarked
+        })
+    }
+
+    /// LOCAL DIVERGENCE (sumit-m/buzz): free the name of a repository whose
+    /// delete [`Db::begin_repo_delete`] marked, once its objects are gone.
+    /// Returns the rows removed.
+    pub async fn finish_repo_delete(
+        &self,
+        community: CommunityId,
+        owner: &str,
+        repo_id: &str,
     ) -> Result<u64> {
-        let community = scope.home_key()?;
-        purge_repo_name(&self.pool, community, repo_id, owner_pubkey).await
+        let mut tx = crate::begin_community_write_transaction(
+            &self.pool,
+            community,
+            crate::observability::WriterOperation::Authorization,
+        )
+        .await?;
+        let result = sqlx::query(
+            "DELETE FROM git_repo_names \
+             WHERE community_id = $1 AND repo_id = $2 AND owner_pubkey = $3 \
+               AND deleting_at IS NOT NULL",
+        )
+        .bind(community.as_uuid())
+        .bind(repo_id)
+        .bind(owner)
+        .execute(tx.conn())
+        .await?;
+        tx.commit().await?;
+        Ok(result.rows_affected())
+    }
+
+    /// LOCAL DIVERGENCE (sumit-m/buzz): repository deletes marked at least
+    /// `older_than` ago, as (community, owner, repo id). A delete finishes
+    /// right after its mark, so one still here is a delete whose object
+    /// removal failed (see buzz-relay `repo_delete`).
+    pub async fn stuck_repo_deletes(
+        &self,
+        older_than: std::time::Duration,
+    ) -> Result<Vec<(CommunityId, String, String)>> {
+        let rows: Vec<(uuid::Uuid, String, String)> = sqlx::query_as(
+            "SELECT community_id, owner_pubkey, repo_id FROM git_repo_names \
+              WHERE deleting_at < now() - make_interval(secs => $1)",
+        )
+        .bind(older_than.as_secs_f64())
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(community, owner, repo)| (CommunityId::from_uuid(community), owner, repo))
+            .collect())
     }
 }
 

@@ -129,6 +129,9 @@ fn sanitize_component(value: &str) -> Option<String> {
         || trimmed == ".."
         || trimmed.contains('/')
         || trimmed.contains('\\')
+        // A git URL scheme (`ext::`, `file:`) in a directory name would be
+        // read as a remote, not a path.
+        || trimmed.contains(':')
     {
         return None;
     }
@@ -189,10 +192,11 @@ mod tests {
 
     #[test]
     fn traversal_components_are_refused() {
-        for bad in ["..", ".", "", "../etc", "a/b", "a\\b"] {
+        for bad in ["..", ".", "", "../etc", "a/b", "a\\b", "ext::sh", "x:y"] {
             assert_eq!(sanitize_component(bad), None, "{bad} must not be a name");
         }
         assert!(local_repo_candidates("..", Some("http://host/git/o/..")).is_empty());
+        assert_eq!(sanitize_component("-leading").as_deref(), Some("-leading"));
     }
 
     /// Two owners' repositories of one name: each finds its own checkout, and

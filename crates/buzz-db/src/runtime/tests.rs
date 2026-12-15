@@ -4714,7 +4714,8 @@ async fn media_becomes_unused_when_its_messages_go() {
         .await
         .expect("create channel")
         .id;
-    let [attached, loose, profile, foreign] = ["a1", "b2", "c3", "d4"].map(|seed| seed.repeat(32));
+    let [attached, loose, profile, foreign, linked, icon] =
+        ["a1", "b2", "c3", "d4", "e5", "f6"].map(|seed| seed.repeat(32));
     for sha in [&attached, &loose, &profile] {
         db.record_media_upload(crate::Scope::Home(community), sha, &owner)
             .await
@@ -4733,6 +4734,11 @@ async fn media_becomes_unused_when_its_messages_go() {
                 &format!("x {attached}"),
             ])
             .expect("imeta tag"),
+            Tag::parse([
+                "r",
+                &format!("https://relay.test/{}.png", linked.to_uppercase()),
+            ])
+            .expect("r tag"),
         ])
         .sign_with_keys(&keys)
         .expect("sign message");
@@ -4749,11 +4755,18 @@ async fn media_becomes_unused_when_its_messages_go() {
         .await
         .expect("insert profile");
 
-    let all = [&attached, &loose, &profile, &foreign].map(|sha| sha.to_string());
+    sqlx::query("UPDATE communities SET icon = $2 WHERE id = $1")
+        .bind(community.as_uuid())
+        .bind(format!("https://relay.test/{icon}.png"))
+        .execute(&db.pool)
+        .await
+        .expect("set icon");
+
+    let all = [&attached, &loose, &profile, &foreign, &linked, &icon].map(|sha| sha.to_string());
     assert_eq!(
         db.unused_media(community, &all).await.expect("unused"),
         vec![loose.clone(), foreign.clone()],
-        "attached and profile media are in use"
+        "attached, linked, profile and icon media are in use"
     );
 
     let purged = db

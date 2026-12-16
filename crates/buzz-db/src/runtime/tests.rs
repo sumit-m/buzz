@@ -4196,7 +4196,8 @@ async fn hard_deleting_a_channel_leaves_no_members_or_read_frontiers() {
 }
 
 /// LOCAL DIVERGENCE: clearing a channel destroys its message kinds, any
-/// author's, and keeps the channel, its state kinds, and other channels.
+/// author's, and keeps the channel, its state kinds, and other channels. A
+/// destroyed mention's row goes, and the per-user index is told to forget it.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn clearing_a_channel_destroys_only_its_messages() {
@@ -4243,6 +4244,25 @@ async fn clearing_a_channel_destroys_only_its_messages() {
     insert(buzz_core::kind::KIND_SYSTEM_MESSAGE, cleared, "{}").await;
     insert(buzz_core::kind::KIND_CANVAS, cleared, "canvas").await;
     insert(buzz_core::kind::KIND_STREAM_MESSAGE, spared, "other").await;
+    let mentioned = Keys::generate().public_key().to_hex();
+    let mention = EventBuilder::new(
+        Kind::Custom(buzz_core::kind::KIND_STREAM_MESSAGE as u16),
+        "mention",
+    )
+    .tags(vec![
+        Tag::parse(["h", &cleared.to_string()]).expect("h tag"),
+        Tag::parse(["p", &mentioned]).expect("p tag"),
+    ])
+    .sign_with_keys(&Keys::generate())
+    .expect("sign");
+    db.insert_event(crate::Scope::Channel(community, cleared), &mention)
+        .await
+        .expect("insert mention");
+    // Active only from here, so every mentions item below is the clear's.
+    sqlx::query("INSERT INTO user_mentions_activation DEFAULT VALUES ON CONFLICT DO NOTHING")
+        .execute(&db.pool)
+        .await
+        .expect("activate the mentions index");
     let reported: Vec<u8> =
         sqlx::query_scalar("SELECT id FROM events WHERE community_id = $1 AND content = 'message'")
             .bind(community.as_uuid())
@@ -4302,7 +4322,37 @@ async fn clearing_a_channel_destroys_only_its_messages() {
         .clear_channel_events(community, cleared, buzz_core::kind::CLEARED_CHANNEL_KINDS)
         .await
         .expect("clear");
-    assert_eq!(destroyed.ids.len(), 3, "message, reaction and system row");
+    assert_eq!(
+        destroyed.ids.len(),
+        4,
+        "message, mention, reaction and system row"
+    );
+    let mention_id = mention.id.as_bytes().to_vec();
+    let mention_rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM event_mentions WHERE community_id = $1 AND event_id = $2",
+    )
+    .bind(community.as_uuid())
+    .bind(&mention_id)
+    .fetch_one(&db.pool)
+    .await
+    .expect("count mention rows");
+    assert_eq!(mention_rows, 0, "the destroyed mention's row goes");
+    let queued: Vec<serde_json::Value> =
+        sqlx::query_scalar("SELECT payload FROM outbox WHERE community_id = $1 AND kind = $2")
+            .bind(community.as_uuid())
+            .bind(crate::user_mentions::OUTBOX_KIND)
+            .fetch_all(&db.pool)
+            .await
+            .expect("read mentions items");
+    assert_eq!(
+        queued,
+        vec![serde_json::json!({
+            "id": hex::encode(&mention_id),
+            "created_at": mention.created_at.as_u64(),
+            "recipients": [mentioned],
+        })],
+        "the index is told to forget the mention"
+    );
 
     let survivors: Vec<String> =
         sqlx::query_scalar("SELECT content FROM events WHERE community_id = $1 ORDER BY content")

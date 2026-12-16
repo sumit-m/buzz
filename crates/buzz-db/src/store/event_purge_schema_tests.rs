@@ -12,10 +12,13 @@ use super::{
 };
 
 /// Tables a purge reaches outside the statement lists: the events
-/// themselves, and a deleted channel's workflows through upstream's
+/// themselves, their mention rows and the per-user index those reconcile
+/// (`retire_mentions`), and a deleted channel's workflows through upstream's
 /// `delete_workflow_with_children`.
-const PURGED_ELSEWHERE: [&str; 5] = [
+const PURGED_ELSEWHERE: [&str; 7] = [
     "events",
+    "event_mentions",
+    "user_mentions",
     "workflows",
     "workflow_runs",
     "workflow_approvals",
@@ -23,7 +26,11 @@ const PURGED_ELSEWHERE: [&str; 5] = [
 ];
 
 /// Keyed by an event or a channel, and deliberately left by every purge.
-const KEPT: [(&str, &str); 16] = [
+const KEPT: [(&str, &str); 17] = [
+    (
+        "agent_grant_admissions",
+        "a role grant's admission, not channel content; grants join the live event",
+    ),
     (
         "archived_identities",
         "an identity archive request, not channel content",

@@ -1882,6 +1882,38 @@ async fn lock_reactions_on(
     Ok(())
 }
 
+/// LOCAL DIVERGENCE: the admitted community write every purge runs in.
+async fn community_purge_transaction(
+    pool: &PgPool,
+    community_id: CommunityId,
+) -> Result<CommunityTx> {
+    crate::begin_community_event_write_transaction(
+        pool,
+        crate::WriteScope::Community(community_id),
+        crate::observability::WriterOperation::EventWrite,
+    )
+    .await
+}
+
+/// LOCAL DIVERGENCE: delete the mention rows of destroyed events and queue
+/// their reconcile, as upstream's removal paths do, so the per-user mentions
+/// index forgets them too.
+async fn retire_mentions(
+    tx: &mut CommunityTx,
+    community_id: CommunityId,
+    ids: &[Vec<u8>],
+) -> Result<()> {
+    let rows: Vec<crate::user_mentions::MentionRow> = sqlx::query_as(
+        "DELETE FROM event_mentions WHERE community_id = $1 AND event_id = ANY($2) \
+         RETURNING event_id, event_created_at, channel_id, pubkey_hex",
+    )
+    .bind(community_id.as_uuid())
+    .bind(ids)
+    .fetch_all(tx.conn())
+    .await?;
+    crate::user_mentions::stage_removed(tx, &crate::user_mentions::removed_from_rows(rows)).await
+}
+
 /// Physically delete a soft-deleted event, everything it anchors, and every
 /// row that references any of them.
 ///
@@ -1914,18 +1946,18 @@ pub async fn purge_deleted_event(
     event_id: &[u8],
     root_event_id: Option<&[u8]>,
 ) -> Result<PurgedEvents> {
-    let mut tx = pool.begin().await?;
+    let mut tx = community_purge_transaction(pool, community_id).await?;
     let mut media =
-        super::media_gc::media_hashes_of_events(&mut tx, community_id, &[event_id.to_vec()])
+        super::media_gc::media_hashes_of_events(tx.conn(), community_id, &[event_id.to_vec()])
             .await?;
 
-    lock_reactions_on(&mut tx, community_id, &[event_id.to_vec()]).await?;
+    lock_reactions_on(tx.conn(), community_id, &[event_id.to_vec()]).await?;
     let target: Option<Option<uuid::Uuid>> = sqlx::query_scalar(
         "DELETE FROM events WHERE community_id = $1 AND id = $2 RETURNING channel_id",
     )
     .bind(community_id.as_uuid())
     .bind(event_id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(tx.conn())
     .await?;
 
     let Some(channel) = target else {
@@ -1955,13 +1987,15 @@ pub async fn purge_deleted_event(
         .bind(community_id.as_uuid())
         .bind(&level)
         .bind(&thread)
-        .fetch_all(&mut *tx)
+        .fetch_all(tx.conn())
         .await?;
         if level.is_empty() {
             break;
         }
-        media.extend(super::media_gc::media_hashes_of_events(&mut tx, community_id, &level).await?);
-        lock_reactions_on(&mut tx, community_id, &level).await?;
+        media.extend(
+            super::media_gc::media_hashes_of_events(tx.conn(), community_id, &level).await?,
+        );
+        lock_reactions_on(tx.conn(), community_id, &level).await?;
         let live_in_root: i64 = sqlx::query_scalar(
             "WITH gone AS ( \
                  DELETE FROM events WHERE community_id = $1 AND id = ANY($2) \
@@ -1973,7 +2007,7 @@ pub async fn purge_deleted_event(
         .bind(community_id.as_uuid())
         .bind(&level)
         .bind(root_event_id)
-        .fetch_one(&mut *tx)
+        .fetch_one(tx.conn())
         .await?;
         if root_event_id.is_some() {
             descendants_removed += live_in_root;
@@ -1992,10 +2026,10 @@ pub async fn purge_deleted_event(
     )
     .bind(community_id.as_uuid())
     .bind(&thread)
-    .fetch_all(&mut *tx)
+    .fetch_all(tx.conn())
     .await?;
     media.extend(
-        super::media_gc::media_hashes_of_events(&mut tx, community_id, &reaction_events).await?,
+        super::media_gc::media_hashes_of_events(tx.conn(), community_id, &reaction_events).await?,
     );
     media.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
     media.dedup_by(|later, kept| later.0 == kept.0);
@@ -2003,7 +2037,7 @@ pub async fn purge_deleted_event(
     sqlx::query("DELETE FROM events WHERE community_id = $1 AND id = ANY($2)")
         .bind(community_id.as_uuid())
         .bind(&reaction_events)
-        .execute(&mut *tx)
+        .execute(tx.conn())
         .await?;
 
     let mut doomed = thread;
@@ -2018,10 +2052,11 @@ pub async fn purge_deleted_event(
         .bind(community_id.as_uuid())
         .bind(root_id)
         .bind(descendants_removed as i32)
-        .execute(&mut *tx)
+        .execute(tx.conn())
         .await?;
     }
 
+    retire_mentions(&mut tx, community_id, &doomed).await?;
     for statement in PURGED_EVENT_DEPENDENTS
         .into_iter()
         .chain(DESTROYED_EVENT_DEPENDENTS)
@@ -2030,7 +2065,7 @@ pub async fn purge_deleted_event(
         sqlx::query(statement)
             .bind(community_id.as_uuid())
             .bind(&doomed)
-            .execute(&mut *tx)
+            .execute(tx.conn())
             .await?;
     }
 
@@ -2046,8 +2081,7 @@ pub async fn purge_deleted_event(
 /// Rows keyed by a purged or cleared event (`$2`, the destroyed ids).
 /// `reactions` is hit on both columns: `event_id` when a destroyed event was
 /// reacted to, `reaction_event_id` when it was itself the kind:7.
-const PURGED_EVENT_DEPENDENTS: [&str; 5] = [
-    "DELETE FROM event_mentions WHERE community_id = $1 AND event_id = ANY($2)",
+const PURGED_EVENT_DEPENDENTS: [&str; 4] = [
     "DELETE FROM reactions WHERE community_id = $1 \
      AND (event_id = ANY($2) OR reaction_event_id = ANY($2))",
     "DELETE FROM thread_metadata WHERE community_id = $1 AND event_id = ANY($2)",
@@ -2057,8 +2091,7 @@ const PURGED_EVENT_DEPENDENTS: [&str; 5] = [
 
 /// Rows keyed by a deleted channel's events (`$2`, the destroyed ids); its
 /// `thread_metadata` goes by channel in [`DELETED_CHANNEL_ROWS`].
-const DELETED_CHANNEL_EVENT_DEPENDENTS: [&str; 5] = [
-    "DELETE FROM event_mentions WHERE community_id = $1 AND event_id = ANY($2)",
+const DELETED_CHANNEL_EVENT_DEPENDENTS: [&str; 4] = [
     "DELETE FROM reactions WHERE community_id = $1 \
      AND (event_id = ANY($2) OR reaction_event_id = ANY($2))",
     "DELETE FROM push_wake_outbox WHERE community_id = $1 AND event_id = ANY($2)",
@@ -2146,12 +2179,7 @@ pub async fn hard_delete_channel_events(
     community_id: CommunityId,
     channel_id: uuid::Uuid,
 ) -> Result<u64> {
-    let mut tx = crate::begin_community_event_write_transaction(
-        pool,
-        crate::WriteScope::Community(community_id),
-        crate::observability::WriterOperation::EventWrite,
-    )
-    .await?;
+    let mut tx = community_purge_transaction(pool, community_id).await?;
 
     sqlx::query(
         "SELECT 1 FROM reactions r \
@@ -2198,6 +2226,7 @@ pub async fn hard_delete_channel_events(
     let destroyed = events + notifications.len() as u64;
     doomed.extend(notifications);
 
+    retire_mentions(&mut tx, community_id, &doomed).await?;
     for statement in DELETED_CHANNEL_EVENT_DEPENDENTS
         .into_iter()
         .chain(DESTROYED_EVENT_DEPENDENTS)
@@ -2267,7 +2296,7 @@ pub async fn clear_channel_events(
     kinds: &[u32],
 ) -> Result<PurgedEvents> {
     let kinds: Vec<i32> = kinds.iter().map(|&kind| kind as i32).collect();
-    let mut tx = pool.begin().await?;
+    let mut tx = community_purge_transaction(pool, community_id).await?;
 
     let mut doomed: Vec<Vec<u8>> = sqlx::query_scalar(
         "SELECT id FROM events WHERE community_id = $1 AND channel_id = $2 AND kind = ANY($3)",
@@ -2275,7 +2304,7 @@ pub async fn clear_channel_events(
     .bind(community_id.as_uuid())
     .bind(channel_id)
     .bind(&kinds)
-    .fetch_all(&mut *tx)
+    .fetch_all(tx.conn())
     .await?;
 
     // Delete what was found, then what names it, until nothing does. A reply or
@@ -2287,12 +2316,14 @@ pub async fn clear_channel_events(
     let mut media = Vec::new();
     let mut found = doomed.clone();
     while !found.is_empty() {
-        media.extend(super::media_gc::media_hashes_of_events(&mut tx, community_id, &found).await?);
-        lock_reactions_on(&mut tx, community_id, &found).await?;
+        media.extend(
+            super::media_gc::media_hashes_of_events(tx.conn(), community_id, &found).await?,
+        );
+        lock_reactions_on(tx.conn(), community_id, &found).await?;
         sqlx::query("DELETE FROM events WHERE community_id = $1 AND id = ANY($2)")
             .bind(community_id.as_uuid())
             .bind(&found)
-            .execute(&mut *tx)
+            .execute(tx.conn())
             .await?;
         // Only rows still standing: what this transaction deleted is gone.
         found = sqlx::query_scalar(
@@ -2307,13 +2338,14 @@ pub async fn clear_channel_events(
         .bind(community_id.as_uuid())
         .bind(&found)
         .bind(&kinds)
-        .fetch_all(&mut *tx)
+        .fetch_all(tx.conn())
         .await?;
         doomed.extend(found.iter().cloned());
     }
     media.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
     media.dedup_by(|later, kept| later.0 == kept.0);
 
+    retire_mentions(&mut tx, community_id, &doomed).await?;
     for statement in PURGED_EVENT_DEPENDENTS
         .into_iter()
         .chain(DESTROYED_EVENT_DEPENDENTS)
@@ -2322,7 +2354,7 @@ pub async fn clear_channel_events(
         sqlx::query(statement)
             .bind(community_id.as_uuid())
             .bind(&doomed)
-            .execute(&mut *tx)
+            .execute(tx.conn())
             .await?;
     }
 

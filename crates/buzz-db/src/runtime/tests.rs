@@ -4096,12 +4096,15 @@ async fn hard_deleting_a_channel_leaves_no_members_or_read_frontiers() {
 
     // A delete whose purge failed leaves the channel soft-deleted; the
     // relay's sweep finds it once it is old enough and finishes it.
-    sqlx::query("UPDATE channels SET deleted_at = now() WHERE community_id = $1 AND id = $2")
-        .bind(community.as_uuid())
-        .bind(channel)
-        .execute(&db.pool)
-        .await
-        .expect("soft delete");
+    sqlx::query(
+        "UPDATE channels SET deleted_at = now(), handle = 'doomed', mentionable = true \
+          WHERE community_id = $1 AND id = $2",
+    )
+    .bind(community.as_uuid())
+    .bind(channel)
+    .execute(&db.pool)
+    .await
+    .expect("soft delete");
     let stuck = |age: u64| db.stuck_channel_deletes(std::time::Duration::from_secs(age));
     assert!(
         !stuck(600)
@@ -4120,8 +4123,14 @@ async fn hard_deleting_a_channel_leaves_no_members_or_read_frontiers() {
         .expect("hard delete");
 
     // The row stays, emptied, so the id can never be created again.
-    let (name, description, deleted): (String, Option<String>, bool) = sqlx::query_as(
-        "SELECT name, description, deleted_at IS NOT NULL FROM channels \
+    let (name, description, handle, mentionable, deleted): (
+        String,
+        Option<String>,
+        Option<String>,
+        bool,
+        bool,
+    ) = sqlx::query_as(
+        "SELECT name, description, handle, mentionable, deleted_at IS NOT NULL FROM channels \
           WHERE community_id = $1 AND id = $2",
     )
     .bind(community.as_uuid())
@@ -4129,7 +4138,10 @@ async fn hard_deleting_a_channel_leaves_no_members_or_read_frontiers() {
     .fetch_one(&db.pool)
     .await
     .expect("tombstone");
-    assert_eq!((name.as_str(), description, deleted), ("", None, true));
+    assert_eq!(
+        (name.as_str(), description, handle, mentionable, deleted),
+        ("", None, None, false, true)
+    );
     assert!(
         !stuck(0)
             .await

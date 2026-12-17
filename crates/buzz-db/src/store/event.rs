@@ -2270,6 +2270,7 @@ pub async fn hard_delete_channel_events(
                 topic = NULL, topic_set_by = NULL, topic_set_at = NULL, \
                 purpose = NULL, purpose_set_by = NULL, purpose_set_at = NULL, \
                 participant_hash = NULL, nip29_group_id = NULL, labels = '{}', \
+                handle = NULL, mentionable = false, \
                 ttl_seconds = NULL, ttl_deadline = NULL, auto_join = false, \
                 deleted_at = COALESCE(deleted_at, now()), updated_at = now() \
           WHERE community_id = $1 AND id = $2",

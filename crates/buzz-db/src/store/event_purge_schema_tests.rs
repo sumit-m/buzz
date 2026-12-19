@@ -26,7 +26,7 @@ const PURGED_ELSEWHERE: [&str; 7] = [
 ];
 
 /// Keyed by an event or a channel, and deliberately left by every purge.
-const KEPT: [(&str, &str); 17] = [
+const KEPT: [(&str, &str); 18] = [
     (
         "agent_grant_admissions",
         "a role grant's admission, not channel content; grants join the live event",
@@ -65,6 +65,7 @@ const KEPT: [(&str, &str); 17] = [
         "push_gateway_delivery_auth_replays",
         "short-lived replay guard",
     ),
+    ("nip_fi_virtual_replays", "short-lived replay guard"),
     ("push_leases", "short-lived delivery lease"),
     ("relay_admin_actions", "relay audit log"),
     (

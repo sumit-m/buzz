@@ -2101,7 +2101,7 @@ const DELETED_CHANNEL_EVENT_DEPENDENTS: [&str; 4] = [
 
 /// Rows keyed by a deleted channel (`$2`, its id). Its workflows go through
 /// upstream's `delete_workflow_with_children`, and its own row stays, emptied.
-const DELETED_CHANNEL_ROWS: [&str; 7] = [
+const DELETED_CHANNEL_ROWS: [&str; 9] = [
     "DELETE FROM thread_metadata WHERE community_id = $1 AND channel_id = $2",
     "DELETE FROM channel_members WHERE community_id = $1 AND channel_id = $2",
     "DELETE FROM personal_read_frontiers WHERE community_id = $1 AND channel_id = $2",
@@ -2110,6 +2110,8 @@ const DELETED_CHANNEL_ROWS: [&str; 7] = [
     "DELETE FROM artifact_revisions WHERE community_id = $1 AND artifact_id IN \
      (SELECT artifact_id FROM artifact_heads WHERE community_id = $1 AND channel_id = $2)",
     "DELETE FROM artifact_heads WHERE community_id = $1 AND channel_id = $2",
+    "DELETE FROM channel_import_event_map WHERE community_id = $1 AND channel_id = $2",
+    "DELETE FROM channel_import_jobs WHERE community_id = $1 AND channel_id = $2",
 ];
 
 /// LOCAL DIVERGENCE: rows that name destroyed events (`$2`) without being

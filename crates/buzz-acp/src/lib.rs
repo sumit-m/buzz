@@ -11,6 +11,7 @@ mod config;
 mod edit_routing;
 mod engram_fetch;
 mod facts_fetch;
+mod files_chat;
 mod filter;
 mod folders;
 mod isolated_execution;
@@ -2181,7 +2182,9 @@ fn handle_cancel_thread_turn_control(
     };
 
     // The scope `SessionScope::derive` gives an event in this thread.
-    let target = if conversation_scoped(channel_id) {
+    // LOCAL DIVERGENCE: a Files chat's thread is its own scope under
+    // every policy (files_chat.rs).
+    let target = if conversation_scoped(channel_id) && !files_chat::is_chat_root(&root_event_id) {
         scope::SessionScope::Conversation { channel_id }
     } else {
         scope::SessionScope::Thread {
@@ -2277,10 +2280,11 @@ fn handle_switch_model_control(
     // A turn is in flight for this channel iff a task_map entry exists. The
     // agent is moved out of the pool during a turn, so the control oneshot is
     // the only reachable lever; an idle channel has no such entry.
-    let turn_in_flight = pool
-        .task_map()
-        .values()
-        .any(|m| m.channel_id == Some(channel_id));
+    // LOCAL DIVERGENCE: a Files chat's turn is not the channel's
+    // (files_chat.rs).
+    let turn_in_flight = pool.task_map().values().any(|m| {
+        m.channel_id == Some(channel_id) && !m.scope.as_ref().is_some_and(files_chat::is_chat)
+    });
 
     let status = if pool.channel_control_is_ambiguous(channel_id) {
         // The Desktop protocol names channels, not sessions. Never switch one
@@ -4721,10 +4725,17 @@ fn signal_in_flight_task(
     if pool.channel_control_is_ambiguous(channel_id) {
         return false;
     }
+    // LOCAL DIVERGENCE: the channel's own turn first; a Files chat's
+    // turn only when it is all that runs there (files_chat.rs).
+    let is_chat = |m: &pool::TaskMeta| m.scope.as_ref().is_some_and(files_chat::is_chat);
+    let own = pool
+        .task_map()
+        .values()
+        .any(|m| m.channel_id == Some(channel_id) && !is_chat(m));
     let entry = pool
         .task_map_mut()
         .values_mut()
-        .find(|m| m.channel_id == Some(channel_id));
+        .find(|m| m.channel_id == Some(channel_id) && (!own || !is_chat(m)));
 
     if let Some(meta) = entry {
         if let Some(tx) = meta.control_tx.take() {
@@ -7370,6 +7381,42 @@ mod owner_control_command_tests {
             &thread_scope(ch, &"c".repeat(64)),
             ControlSignal::Steer
         ));
+    }
+
+    // LOCAL DIVERGENCE (files_chat.rs): a Files chat's turn beside the
+    // channel's own leaves channel-only controls with one target.
+    #[tokio::test]
+    async fn channel_controls_pass_over_a_files_chat() {
+        let mut pool = AgentPool::from_slots(vec![]);
+        let ch = Uuid::new_v4();
+        let root = "9f".repeat(32);
+        files_chat::remember_for_test(&root);
+        let chat = thread_scope(ch, &root);
+        let channel = scope::SessionScope::Conversation { channel_id: ch };
+        let (tx_chat, rx_chat) = tokio::sync::oneshot::channel();
+        let (tx_channel, rx_channel) = tokio::sync::oneshot::channel();
+        insert_task_meta(&mut pool, 0, chat.clone(), tx_chat);
+        insert_task_meta(&mut pool, 1, channel, tx_channel);
+
+        assert!(!pool.channel_control_is_ambiguous(ch));
+        assert!(signal_in_flight_task(&mut pool, ch, ControlSignal::Cancel));
+        assert_eq!(rx_channel.await.unwrap(), ControlSignal::Cancel);
+
+        // The chat's turn answers to its own thread.
+        assert!(signal_in_flight_task_for_scope(
+            &mut pool,
+            &chat,
+            ControlSignal::Cancel
+        ));
+        assert_eq!(rx_chat.await.unwrap(), ControlSignal::Cancel);
+
+        // Alone in the channel, the chat's turn is what a channel Stop means:
+        // the app names the channel until it knows the turn's thread.
+        let mut pool = AgentPool::from_slots(vec![]);
+        let (tx_chat, rx_chat) = tokio::sync::oneshot::channel();
+        insert_task_meta(&mut pool, 0, chat, tx_chat);
+        assert!(signal_in_flight_task(&mut pool, ch, ControlSignal::Cancel));
+        assert_eq!(rx_chat.await.unwrap(), ControlSignal::Cancel);
     }
 
     // Fix #1: a thread must not get a second provider session when the worker

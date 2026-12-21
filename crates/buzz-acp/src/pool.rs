@@ -1563,7 +1563,9 @@ impl AgentPool {
                     .flat_map(|a| a.state.sessions.keys()),
             )
             .chain(self.task_map.values().filter_map(|m| m.scope.as_ref()))
-            .filter(|scope| scope.channel_id() == channel_id);
+            // LOCAL DIVERGENCE: a Files chat's session is never what a
+            // channel-only control names (files_chat.rs).
+            .filter(|scope| scope.channel_id() == channel_id && !crate::files_chat::is_chat(scope));
         let Some(first) = scopes.next() else {
             return false;
         };
@@ -1633,7 +1635,10 @@ impl AgentPool {
                         .state
                         .sessions
                         .keys()
-                        .find(|scope| scope.channel_id() == channel_id)
+                        // LOCAL DIVERGENCE: not a Files chat's (files_chat.rs).
+                        .find(|scope| {
+                            scope.channel_id() == channel_id && !crate::files_chat::is_chat(scope)
+                        })
                         .cloned()
                         .map(|scope| (index, scope))
                 })
@@ -3016,7 +3021,13 @@ pub async fn run_prompt_task(
                     has_repositories.then(|| crate::repos_probe::repositories_section(cid));
                 let folders = crate::folders::channel_has_folders(cid)
                     .then(|| crate::folders::folders_section(cid));
-                let sections: Vec<String> = [repositories, folders].into_iter().flatten().collect();
+                // LOCAL DIVERGENCE: a Files chat's session learns what
+                // its messages' tags mean, in the same slot (files_chat.rs).
+                let chat = crate::files_chat::is_chat(scope).then(crate::files_chat::section);
+                let sections: Vec<String> = [repositories, folders, chat]
+                    .into_iter()
+                    .flatten()
+                    .collect();
                 if !sections.is_empty() {
                     pending_repos = Some((scope.clone(), sections.join("\n\n")));
                 }

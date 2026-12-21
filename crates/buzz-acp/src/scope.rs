@@ -146,13 +146,20 @@ impl SessionScope {
         event: &Event,
         edit: Option<&ResolvedEdit>,
     ) -> Self {
-        if is_dm || policy == SessionPolicy::Channel {
+        if is_dm {
+            return Self::Conversation { channel_id };
+        }
+        let root_event_id = reply_thread(event, edit);
+        // LOCAL DIVERGENCE: a Files chat is its own thread session
+        // whatever the policy (see `files_chat`).
+        let chat = crate::files_chat::claims(event, &root_event_id);
+        if policy == SessionPolicy::Channel && !chat {
             return Self::Conversation { channel_id };
         }
 
         Self::Thread {
             channel_id,
-            root_event_id: reply_thread(event, edit),
+            root_event_id,
         }
     }
 

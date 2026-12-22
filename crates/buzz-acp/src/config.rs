@@ -588,6 +588,12 @@ pub struct CliArgs {
     #[arg(long, env = "BUZZ_ACP_RESPOND_TO_ALLOWLIST", value_delimiter = ',')]
     pub respond_to_allowlist: Option<Vec<String>>,
 
+    /// LOCAL DIVERGENCE: folder where the host records who the owner's other
+    /// agents take instructions from (`<pubkey>/<agent>` holding a mode). An
+    /// owner-only agent answers only those recorded as owner-only.
+    #[arg(long, env = "BUZZ_ACP_PEER_RESPOND_TO")]
+    pub peer_respond_to: Option<PathBuf>,
+
     /// Comma-separated list of allowed `--respond-to` modes.
     /// When set, the harness rejects startup if `--respond-to` is not in this list.
     /// Modes: owner-only, allowlist, anyone, nobody.
@@ -704,6 +710,8 @@ pub struct Config {
     pub respond_to: RespondTo,
     /// Validated allowlist of pubkey hex strings (used when respond_to == Allowlist).
     pub respond_to_allowlist: HashSet<String>,
+    /// LOCAL DIVERGENCE: who the owner's other agents take instructions from.
+    pub peer_respond_to: Option<PathBuf>,
     /// Allowed `respond_to` modes. Empty = all modes allowed.
     pub allowed_respond_to: Vec<String>,
     /// Per-persona env vars to inject at agent spawn time (e.g., GOOSE_PROVIDER, GOOSE_MODEL, BUZZ_AGENT_MODEL).
@@ -1349,6 +1357,7 @@ impl Config {
                 .map(str::to_string),
             respond_to: args.respond_to,
             respond_to_allowlist,
+            peer_respond_to: args.peer_respond_to,
             allowed_respond_to,
             persona_env_vars,
             has_generated_codex_config,
@@ -1730,6 +1739,7 @@ mod tests {
             effort: None,
             respond_to: RespondTo::Anyone,
             respond_to_allowlist: HashSet::new(),
+            peer_respond_to: None,
             allowed_respond_to: Vec::new(),
             persona_env_vars: vec![],
             has_generated_codex_config: false,

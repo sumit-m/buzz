@@ -2001,11 +2001,16 @@ pub enum NotesCmd {
 /// LOCAL DIVERGENCE (sumit-m/buzz): `buzz folders` (commands/folders.rs).
 #[derive(Subcommand)]
 pub enum FoldersCmd {
-    /// List the channel's Folders, each with its path on disk
+    /// List the channel's Folders, each with its path on disk and its link
     List {
         /// Channel UUID
         #[arg(long)]
         channel: String,
+    },
+    /// Get the `buzz://` link of a Folder, or of a file or subfolder in one
+    Link {
+        /// Its path on disk
+        path: std::path::PathBuf,
     },
 }
 
@@ -3117,8 +3122,13 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         return Err(commands::agents::retired_draft());
     }
     // LOCAL DIVERGENCE (sumit-m/buzz): Folders are local too.
-    if let Cmd::Folders(FoldersCmd::List { ref channel }) = cli.command {
-        return commands::folders::cmd_list(channel, cli.relay.as_deref());
+    if let Cmd::Folders(ref sub) = cli.command {
+        return match sub {
+            FoldersCmd::List { channel } => {
+                commands::folders::cmd_list(channel, cli.relay.as_deref())
+            }
+            FoldersCmd::Link { path } => commands::folders::cmd_link(path, cli.relay.as_deref()),
+        };
     }
     // Pack commands are local-only — no relay connection needed.
     if let Cmd::Pack(ref sub) = cli.command {

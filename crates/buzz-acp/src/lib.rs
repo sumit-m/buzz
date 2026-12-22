@@ -233,6 +233,8 @@ struct OwnerCache {
     siblings: std::sync::Mutex<HashMap<String, SiblingEntry>>,
     retry_base: Duration,
     retry_max: Duration,
+    /// LOCAL DIVERGENCE: see [`OwnerCache::takes_only_owner`].
+    peer_respond_to: Option<std::path::PathBuf>,
 }
 
 impl OwnerCache {
@@ -251,7 +253,36 @@ impl OwnerCache {
             siblings: std::sync::Mutex::new(HashMap::new()),
             retry_base,
             retry_max,
+            peer_respond_to: None,
         }
+    }
+
+    fn with_peer_respond_to(mut self, dir: Option<std::path::PathBuf>) -> Self {
+        self.peer_respond_to = dir;
+        self
+    }
+
+    /// LOCAL DIVERGENCE: whether the host records that `author`, one of the
+    /// owner's agents, takes instructions from nobody else
+    /// (`<peer_respond_to>/<author>/<agent>`, one file per community it
+    /// serves). Read each time, since the owner can open an agent up while this
+    /// one runs. No record is a no: anyone might be instructing it.
+    fn takes_only_owner(&self, author: &str) -> bool {
+        let Some(dir) = &self.peer_respond_to else {
+            return false;
+        };
+        let Ok(entries) = std::fs::read_dir(dir.join(author)) else {
+            return false;
+        };
+        let mut recorded = false;
+        for entry in entries {
+            let mode = entry.and_then(|entry| std::fs::read_to_string(entry.path()));
+            if !mode.is_ok_and(|mode| mode.trim() == RespondTo::OwnerOnly.to_string()) {
+                return false;
+            }
+            recorded = true;
+        }
+        recorded
     }
 
     /// Return the cached owner pubkey.
@@ -438,6 +469,27 @@ async fn is_owner_or_sibling(
     }
 }
 
+/// LOCAL DIVERGENCE: who an owner-only agent answers. A sibling that others
+/// can instruct would pass their requests on under its own key, so only the
+/// owner's agents that are owner-only too are let in.
+async fn is_owner_or_owner_only_sibling(
+    author: &str,
+    owner_cache: &OwnerCache,
+    rest_client: &relay::RestClient,
+) -> bool {
+    if !is_owner_or_sibling(author, owner_cache, rest_client).await {
+        return false;
+    }
+    if owner_cache.get() == Some(author) || owner_cache.takes_only_owner(author) {
+        return true;
+    }
+    tracing::info!(
+        author,
+        "the owner's agent isn't known to be owner-only, so it can't instruct this one"
+    );
+    false
+}
+
 /// Return the workflow owner attributed by a relay-signed workflow message.
 ///
 /// `buzz:workflow-owner` alone is not authority: any ordinary event author can
@@ -559,8 +611,9 @@ fn effective_prompt_author(
 /// dropping the load inside it fails the construction regressions.
 mod inbound_author_gate {
     use super::{
-        effective_prompt_author, is_dm_channel, is_owner_or_sibling, own_workflow_requester, pool,
-        refresh_relay_self, relay, OwnerCache, RespondTo,
+        effective_prompt_author, is_dm_channel, is_owner_or_owner_only_sibling,
+        is_owner_or_sibling, own_workflow_requester, pool, refresh_relay_self, relay, OwnerCache,
+        RespondTo,
     };
     use std::collections::HashSet;
 
@@ -603,13 +656,18 @@ mod inbound_author_gate {
         if is_dm {
             return match respond_to {
                 RespondTo::Nobody => false,
+                RespondTo::OwnerOnly => {
+                    is_owner_or_owner_only_sibling(author, owner_cache, rest_client).await
+                }
                 _ => is_owner_or_sibling(author, owner_cache, rest_client).await,
             };
         }
         match respond_to {
             RespondTo::Anyone => true,
             RespondTo::Nobody => false,
-            RespondTo::OwnerOnly => is_owner_or_sibling(author, owner_cache, rest_client).await,
+            RespondTo::OwnerOnly => {
+                is_owner_or_owner_only_sibling(author, owner_cache, rest_client).await
+            }
             RespondTo::Allowlist => {
                 allowlist.contains(author)
                     || is_owner_or_sibling(author, owner_cache, rest_client).await
@@ -3121,7 +3179,8 @@ async fn run_harness(
             _ => {} // anyone/nobody don't depend on owner
         }
     }
-    let owner_cache = OwnerCache::new(startup_owner.clone());
+    let owner_cache =
+        OwnerCache::new(startup_owner.clone()).with_peer_respond_to(config.peer_respond_to.clone());
 
     let mut relay_observer_control_rx = None;
     let mut relay_observer_publisher_task = None;
@@ -3934,6 +3993,8 @@ async fn run_harness(
                             // launched by the same human). Allowlist adds the
                             // explicit pubkey list on top, for external people;
                             // it never revokes same-owner team bots.
+                            // LOCAL DIVERGENCE: OwnerOnly accepts only the
+                            // siblings that are owner-only themselves.
                             let Some(authorized_event) = authorize_normal_listener_event(
                                 &mut author_gate_ctx,
                                 buzz_event,
@@ -7982,6 +8043,70 @@ mod author_gate_tests {
         cache
     }
 
+    /// The host's records: each `(agent entry, mode)` of `sibling`.
+    fn sibling_records(sibling: &str, entries: &[(&str, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("records");
+        let sibling = dir.path().join(sibling);
+        std::fs::create_dir(&sibling).expect("sibling's folder");
+        for (agent, mode) in entries {
+            std::fs::write(sibling.join(agent), mode).expect("record");
+        }
+        dir
+    }
+
+    async fn owner_only_admits(author: &str, is_dm: bool, cache: &OwnerCache) -> bool {
+        inbound_author_gate::test_author_allowed(
+            &RespondTo::OwnerOnly,
+            &HashSet::new(),
+            author,
+            is_dm,
+            cache,
+            &dummy_rest_client(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn owner_only_admits_a_sibling_only_while_nobody_else_can_instruct_it() {
+        for (entries, admitted) in [
+            (&[("a", "owner-only")][..], true),
+            (&[("a", "anyone")], false),
+            (&[("a", "allowlist")], false),
+            (
+                &[("a", "owner-only"), ("a-other-community", "anyone")],
+                false,
+            ),
+            (&[], false),
+        ] {
+            let records = sibling_records(SIBLING, entries);
+            let cache = cache_with_sibling().with_peer_respond_to(Some(records.path().into()));
+            for is_dm in [false, true] {
+                assert_eq!(
+                    owner_only_admits(SIBLING, is_dm, &cache).await,
+                    admitted,
+                    "{entries:?}, DM {is_dm}"
+                );
+                assert!(owner_only_admits(OWNER, is_dm, &cache).await);
+            }
+        }
+        assert!(
+            !owner_only_admits(SIBLING, false, &cache_with_sibling()).await,
+            "a host that keeps no records vouches for nobody"
+        );
+
+        let records = sibling_records(SIBLING, &[("a", "owner-only")]);
+        std::fs::create_dir(records.path().join(STRANGER)).expect("folder");
+        std::fs::write(records.path().join(STRANGER).join("a"), "owner-only").expect("record");
+        let cache = cache_with_sibling().with_peer_respond_to(Some(records.path().into()));
+        assert!(!owner_only_admits(STRANGER, false, &cache).await);
+        assert!(owner_only_admits(SIBLING, false, &cache).await);
+        std::fs::write(records.path().join(SIBLING).join("a"), "anyone").expect("record");
+        assert!(
+            !owner_only_admits(SIBLING, false, &cache).await,
+            "opening an agent up counts at once"
+        );
+    }
+
     /// Serve a NIP-11 document on a loopback port so `InboundAuthorGate` can be
     /// built through the *same* constructor the listeners use, rather than by
     /// injecting an already-resolved relay identity. This is what makes the
@@ -8438,7 +8563,8 @@ mod author_gate_tests {
         );
 
         let event = relay_signed_workflow_dispatch(&relay_keys, &workflow_owner, &agent);
-        let cache = cache_with_sibling();
+        let records = sibling_records(&workflow_owner, &[("a", "owner-only")]);
+        let cache = cache_with_sibling().with_peer_respond_to(Some(records.path().into()));
         cache.cache_sibling(workflow_owner.clone(), true);
         cache.cache_sibling(relay_hex.clone(), false);
 
@@ -8613,7 +8739,8 @@ mod author_gate_tests {
         let (rest_client, server) = nip11_server(serde_json::json!({ "self": relay_hex })).await;
         let workflow_owner = nostr::Keys::generate().public_key().to_hex();
         let event = relay_signed_workflow_dispatch(&relay_keys, &workflow_owner, &agent);
-        let cache = cache_with_sibling();
+        let records = sibling_records(&workflow_owner, &[("a", "owner-only")]);
+        let cache = cache_with_sibling().with_peer_respond_to(Some(records.path().into()));
         cache.cache_sibling(workflow_owner.clone(), true);
         cache.cache_sibling(relay_hex, false);
         let channel_id = Uuid::new_v4();
@@ -8908,7 +9035,8 @@ mod author_gate_tests {
                 ])
                 .sign_with_keys(&relay)
                 .expect("signed workflow event");
-        let cache = cache_with_sibling();
+        let records = sibling_records(&workflow_owner, &[("a", "owner-only")]);
+        let cache = cache_with_sibling().with_peer_respond_to(Some(records.path().into()));
         cache.cache_sibling(workflow_owner.clone(), true);
 
         let (gate, rest_client, server) =
@@ -9107,7 +9235,8 @@ mod author_gate_tests {
 
     #[tokio::test]
     async fn test_owner_only_admits_owner_and_sibling_to_steer() {
-        let cache = cache_with_sibling();
+        let records = sibling_records(SIBLING, &[("a", "owner-only")]);
+        let cache = cache_with_sibling().with_peer_respond_to(Some(records.path().into()));
         for (who, label) in [(OWNER, "owner"), (SIBLING, "sibling")] {
             assert!(
                 inbound_author_gate::test_author_allowed(
@@ -9168,7 +9297,8 @@ mod author_gate_tests {
 
     #[tokio::test]
     async fn test_dm_admits_owner_and_sibling_in_every_responding_mode() {
-        let cache = cache_with_sibling();
+        let records = sibling_records(SIBLING, &[("a", "owner-only")]);
+        let cache = cache_with_sibling().with_peer_respond_to(Some(records.path().into()));
         for mode in [
             RespondTo::OwnerOnly,
             RespondTo::Allowlist,
@@ -10202,6 +10332,7 @@ mod build_mcp_servers_tests {
             effort: None,
             respond_to: config::RespondTo::Anyone,
             respond_to_allowlist: std::collections::HashSet::new(),
+            peer_respond_to: None,
             allowed_respond_to: vec![],
             persona_env_vars: vec![],
             has_generated_codex_config: false,
@@ -11346,6 +11477,7 @@ mod error_outcome_emission_tests {
             effort: None,
             respond_to: config::RespondTo::Anyone,
             respond_to_allowlist: HashSet::new(),
+            peer_respond_to: None,
             allowed_respond_to: vec![],
             persona_env_vars: vec![],
             has_generated_codex_config: false,

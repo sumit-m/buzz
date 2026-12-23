@@ -678,44 +678,25 @@ async fn nip34_patch_series_inherits_repository_audience() {
         "a missing ancestor grants no visibility"
     );
 
-    let ordinary = signed(
+    // LOCAL DIVERGENCE (sumit-m/buzz): a comment on the series follows its
+    // repository too; upstream leaves it readable by everyone.
+    let comment = signed(
         &member,
         1,
-        "ordinaryvisibilityfixture",
+        "commentvisibilityfixture",
         &[&["e", &tip.id.to_hex()]],
         at + 4,
     );
-    publish(&state, &tenant, &member, &ordinary).await;
-    let id_filter = json!({"ids": [ordinary.id.to_hex()]});
-    let search_filter = json!({"kinds": [1], "search": "ordinaryvisibilityfixture"});
-    for reader in [&member, &outsider] {
-        for filter in [&id_filter, &search_filter] {
-            assert_eq!(
-                req_event_ids(&state, &tenant, reader, filter.clone()).await,
-                [ordinary.id.to_hex()]
-            );
-            assert_eq!(
-                bridge(&state, &tenant, reader, "/query", filter.clone()).await,
-                json!([ordinary])
-            );
-        }
-        assert_eq!(count(&state, &tenant, reader, id_filter.clone()).await, 1);
-    }
-    let mut member_live = subscribe(&state, &tenant, &member, &ordinary);
-    let mut outsider_live = subscribe(&state, &tenant, &outsider, &ordinary);
-    let stored = StoredEvent::new(ordinary.clone(), None);
-    super::event::fan_out_event_to_local_subscribers(&state, tenant.community(), &stored).await;
-    expect_delivery(&mut member_live, &ordinary);
-    expect_delivery(&mut outsider_live, &ordinary);
-    super::event::deliver_pubsub_event(
+    publish(&state, &tenant, &member, &comment).await;
+    assert_metadata_audience(
         &state,
-        tenant.community(),
-        &stored,
-        crate::subscription::FanoutRoute::Channel,
+        &tenant,
+        &member,
+        &outsider,
+        &comment,
+        Some("commentvisibilityfixture"),
     )
     .await;
-    expect_delivery(&mut member_live, &ordinary);
-    expect_delivery(&mut outsider_live, &ordinary);
 
     // The existing tip is two links from its repository coordinate.
     let mut ancestor = tip.id;
@@ -927,4 +908,109 @@ async fn nip34_ref_state_keeps_repository_audience_after_rotation() {
         1
     );
     assert_metadata_audience(&third, &tenant, &member, &outsider, &notice, None).await;
+}
+
+// LOCAL DIVERGENCE (sumit-m/buzz), from here on: `buzz_db::git_comments`.
+
+/// Everyone who must, and must not, read `event`, over REQ, COUNT and the
+/// bridge, and live.
+async fn assert_readers(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    event: &Event,
+    allowed: &[(&str, &Keys)],
+    refused: &[(&str, &Keys)],
+) {
+    let filter = json!({"ids": [event.id.to_hex()]});
+    let stored = StoredEvent::new(event.clone(), None);
+    for (readers, reads) in [(allowed, true), (refused, false)] {
+        for (who, key) in readers {
+            let found = req_event_ids(state, tenant, key, filter.clone()).await;
+            assert_eq!(!found.is_empty(), reads, "{who} reads kind {}", event.kind);
+            let counted = count(state, tenant, key, filter.clone()).await;
+            assert_eq!(counted == 1, reads, "{who} counts kind {}", event.kind);
+            let got = bridge(state, tenant, key, "/query", filter.clone()).await;
+            assert_eq!(got != json!([]), reads, "{who} queries kind {}", event.kind);
+            let mut live = subscribe(state, tenant, key, event);
+            super::event::fan_out_event_to_local_subscribers(state, tenant.community(), &stored)
+                .await;
+            assert_eq!(
+                live.try_recv().is_ok(),
+                reads,
+                "{who} live kind {}",
+                event.kind
+            );
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn comments_follow_their_repository_and_other_notes_stay_public() {
+    let state = state_with_ingest_limits().await;
+    let tenant = community(&state, "nip34-comments").await;
+    let [member, outsider] = [Keys::generate(), Keys::generate()];
+    let private = create_channel(&state, &tenant, &member, &[&["visibility", "private"]]).await;
+    let open = create_channel(&state, &tenant, &member, &[]).await;
+    let at = Timestamp::now().as_secs() - 30;
+    let author = member.public_key().to_hex();
+    let named = outsider.public_key().to_hex();
+    let mut roots = Vec::new();
+    for (name, channel) in [("secret", private), ("shared", open)] {
+        let announcement = signed(
+            &member,
+            30617,
+            "",
+            &[&["d", name], &["buzz-channel", &channel.to_string()]],
+            at,
+        );
+        publish(&state, &tenant, &member, &announcement).await;
+        let coord = format!("30617:{author}:{name}");
+        let issue = signed(&member, 1621, "", &[&["a", &coord]], at + 1);
+        publish(&state, &tenant, &member, &issue).await;
+        roots.push((coord, issue.id.to_hex()));
+    }
+    let (coord, issue) = &roots[0];
+    let missing = "ab".repeat(32);
+    let private_notes: [&[&[&str]]; 4] = [
+        &[&["e", issue, "", "root"], &["a", coord], &["t", "approval"]],
+        &[&["e", issue]],
+        &[&["a", coord]],
+        // Naming the outsider, or a note that isn't stored, changes nothing.
+        &[&["e", &missing], &["e", issue], &["p", &named]],
+    ];
+    let (reads, refused) = ([("member", &member)], [("outsider", &outsider)]);
+    for tags in private_notes {
+        let note = signed(&member, 1, "privatecommentfixture", tags, at + 2);
+        publish(&state, &tenant, &member, &note).await;
+        assert_readers(&state, &tenant, &note, &reads, &refused).await;
+    }
+    for filter in [
+        json!({"kinds": [1], "#a": [coord]}),
+        json!({"kinds": [1], "authors": [author]}),
+        json!({"kinds": [1], "search": "privatecommentfixture"}),
+        json!({"kinds": [1], "feed_types": ["mentions"], "limit": 20}),
+    ] {
+        assert_eq!(
+            bridge(&state, &tenant, &outsider, "/query", filter.clone()).await,
+            json!([]),
+            "{filter}"
+        );
+    }
+
+    let everyone = [("member", &member), ("outsider", &outsider)];
+    let hello = signed(&member, 1, "hello", &[], at + 3);
+    publish(&state, &tenant, &member, &hello).await;
+    let id = hello.id.to_hex();
+    let public_notes: [&[&[&str]]; 4] = [
+        &[],
+        &[&["e", &id, "", "reply"]],
+        &[&["e", &missing, "", "root"], &["e", &id, "", "reply"]],
+        &[&["e", &roots[1].1, "", "root"], &["a", &roots[1].0]],
+    ];
+    for tags in public_notes {
+        let note = signed(&member, 1, "publicnote", tags, at + 4);
+        publish(&state, &tenant, &member, &note).await;
+        assert_readers(&state, &tenant, &note, &everyone, &[]).await;
+    }
 }

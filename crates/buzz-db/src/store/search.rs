@@ -393,7 +393,8 @@ impl SearchResult {
     pub fn includes_git_metadata(&self) -> bool {
         self.hits
             .iter()
-            .any(|hit| crate::git_visibility::KINDS.contains(&hit.kind))
+            // LOCAL DIVERGENCE (sumit-m/buzz): comments too (`git_comments`).
+            .any(|hit| crate::git_comments::may_be_metadata(hit.kind))
     }
 }
 

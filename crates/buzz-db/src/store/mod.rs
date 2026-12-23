@@ -39,6 +39,8 @@ mod event_deletion;
 /// App-owned push enqueue and channel TTL refresh for inserted events.
 pub(crate) mod event_follow_up;
 mod event_hydration;
+/// Comments in repository metadata's visibility.
+pub mod git_comments;
 /// Read-time repository access for NIP-34 metadata.
 pub mod git_visibility;
 /// Per-community NIP-FI issuer bindings.

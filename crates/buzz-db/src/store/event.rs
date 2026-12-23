@@ -1713,14 +1713,18 @@ fn count_events_sql(q: &EventQuery, probe_git: bool) -> QueryBuilder<sqlx::Postg
     // scope-lint: manual: both FROM branches bind events.community_id; mention join binds it too
     let mut qb = QueryBuilder::new("SELECT COUNT(*) as cnt");
     if probe_git {
-        let kind = if q.p_tag_hex.is_some() {
-            "e.kind"
+        // LOCAL DIVERGENCE (sumit-m/buzz): comments count too (`git_comments`).
+        let prefix = if q.p_tag_hex.is_some() {
+            "e."
         } else {
-            "kind"
+            "events."
         };
-        qb.push(format!(", COALESCE(bool_or({kind} = ANY("))
+        qb.push(format!(", COALESCE(bool_or({prefix}kind = ANY("))
             .push_bind(crate::git_visibility::KINDS.to_vec())
-            .push(")), FALSE) AS has_git");
+            .push(format!(
+                ") OR {}), FALSE) AS has_git",
+                crate::git_comments::note_needs_check_sql(prefix)
+            ));
     }
     if let Some(ref p_hex) = q.p_tag_hex {
         qb.push(" FROM events e INNER JOIN event_mentions m ON ");
@@ -3675,10 +3679,10 @@ impl Db {
                 {
                     Ok(events)
                         if probe.is_some()
-                            && events.iter().any(|event| {
-                                crate::git_visibility::KINDS
-                                    .contains(&i32::from(event.event.kind.as_u16()))
-                            }) =>
+                            // LOCAL DIVERGENCE: comments too (`git_comments`).
+                            && events
+                                .iter()
+                                .any(|event| crate::git_comments::needs_check(&event.event)) =>
                     {
                         // None of the replica's Git candidates can cross the
                         // authorization boundary. Re-run the full page so

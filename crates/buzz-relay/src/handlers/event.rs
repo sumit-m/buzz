@@ -537,7 +537,8 @@ async fn check_channel_fanout_access(
         matches
     };
 
-    let matches = if buzz_db::git_visibility::KINDS.contains(&(kind as i32)) {
+    // LOCAL DIVERGENCE (sumit-m/buzz): comments too (`git_comments`).
+    let matches = if buzz_db::git_comments::needs_check(&stored_event.event) {
         let ids: std::collections::HashSet<_> =
             matches.iter().map(|found| found.conn_id()).collect();
         let recipients: Vec<_> = ids

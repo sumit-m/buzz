@@ -117,6 +117,15 @@ fn build_mentions_query(
          {KIND_GIT_STATUS_MERGED}, {KIND_GIT_STATUS_CLOSED}, {KIND_GIT_STATUS_DRAFT})"
     ));
     push_visible_channel_filter(&mut qb, "e.channel_id", accessible_channel_ids);
+    // LOCAL DIVERGENCE (sumit-m/buzz): being named in a private repository's
+    // review or comment does not let someone read it.
+    if let Ok(pubkey) = pubkey_bytes.try_into() {
+        let reader = crate::git_visibility::Reader {
+            pubkey,
+            channel_ids: None,
+        };
+        crate::git_visibility::push_filter(&mut qb, "e", &reader);
+    }
     if let Some(s) = since {
         qb.push(" AND m.event_created_at >= ").push_bind(s);
     }

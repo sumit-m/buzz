@@ -47,14 +47,25 @@ pub struct Recipient {
 
 /// Whether a query can return NIP-34 metadata.
 pub fn can_match(kinds: Option<&[i32]>) -> bool {
-    kinds.is_none_or(|kinds| kinds.is_empty() || kinds.iter().any(|kind| KINDS.contains(kind)))
+    // LOCAL DIVERGENCE (sumit-m/buzz): comments count too (`git_comments`).
+    kinds.is_none_or(|kinds| {
+        kinds.is_empty()
+            || kinds
+                .iter()
+                .any(|kind| crate::git_comments::may_be_metadata(*kind))
+    })
 }
 
 // scope-lint: manual: correlated subqueries on the caller's {event} row, each joined on its community_id
 pub(crate) fn push_filter(q: &mut QueryBuilder<Postgres>, event: &str, reader: &Reader) {
     q.push(format!(" AND (CASE WHEN {event}.kind = ANY("));
     q.push_bind(KINDS.to_vec());
-    q.push(") THEN ");
+    // LOCAL DIVERGENCE (sumit-m/buzz): comments count too (`git_comments`).
+    q.push(") OR ");
+    q.push(crate::git_comments::note_needs_check_sql(&format!(
+        "{event}."
+    )));
+    q.push(" THEN ");
     q.push("NOT EXISTS (SELECT 1 FROM (");
     push_required_channels(q, event);
     q.push(") AS required WHERE ");
@@ -82,6 +93,9 @@ const MAX_ANCESTRY_NODES: i32 = 128;
 fn push_required_channels(q: &mut QueryBuilder<Postgres>, event: &str) {
     let probe_limit = MAX_ANCESTRY_NODES + 1;
     let depth = MAX_ANCESTRY_DEPTH;
+    // LOCAL DIVERGENCE (sumit-m/buzz): a comment follows only the NIP-34 events
+    // it names; anything else it names, stored or not, never hides it.
+    let comment = crate::git_comments::COMMENT;
     // Ref-state uses the community's registry name across signer changes.
     // A seed failure can release the reservation while keeping the announce
     // and notice. For such names, require all retained announcement bindings.
@@ -96,7 +110,8 @@ fn push_required_channels(q: &mut QueryBuilder<Postgres>, event: &str) {
             CROSS JOIN LATERAL (
                 SELECT DISTINCT link.tag->>1 AS id_text
                 FROM jsonb_array_elements(ancestor.tags) AS link(tag)
-                WHERE ancestor.kind IN (1617, 1618, 1619, 1621, 1630, 1631, 1632, 1633)
+                WHERE (ancestor.kind = {comment} AND link.tag->>0 = 'e')
+                   OR ancestor.kind IN (1617, 1618, 1619, 1621, 1630, 1631, 1632, 1633)
                   AND ((link.tag->>0 = 'e' AND COALESCE(link.tag->>3, '') IN ('', 'root', 'reply'))
                     OR (link.tag->>0 = 'E' AND ancestor.kind = 1619)
                     OR (link.tag->>0 = 'q' AND ancestor.kind = 1631))
@@ -117,6 +132,7 @@ fn push_required_channels(q: &mut QueryBuilder<Postgres>, event: &str) {
         ")
                 ORDER BY parent.created_at DESC LIMIT 1
             ) parent ON TRUE
+            WHERE ancestor.kind <> {comment} OR parent.id IS NOT NULL
         ),
         bounded_ancestry AS MATERIALIZED (SELECT * FROM ancestry LIMIT {probe_limit}),
         coordinates AS (

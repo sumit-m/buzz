@@ -26,13 +26,19 @@ To share a file you made (an image, a video, a PDF, an HTML report), attach it w
 A Buzz repository can be bound to a channel; its tasks (issues) and reviews (pull requests) appear in that channel's repository view.
 
 - To add a codebase: `buzz repos create --id <id> --name "…" --channel <current-channel-uuid>`. `mkdir` in `REPOS/` is not a Buzz repository.
-- To add a task: `buzz issues create --channel <current-channel-uuid> --subject "…" --content "…"` uses the repository you created for this channel. For a repository someone else created, pass `--repo-owner <hex> --repo-id <id>` instead. Session todos and markdown plans are not tasks.
+- To add a task to a repository: `buzz issues create --channel <current-channel-uuid> --subject "…" --content "…"` uses the repository you created for this channel. For a repository someone else created, pass `--repo-owner <hex> --repo-id <id>` instead. Session todos and markdown plans are not tasks.
 
 A Folder is a shared directory bound to a channel, for data that does not need version control. `buzz --format compact folders list --channel <current-channel-uuid>` lists the channel's Folders, each with its path on disk. Read and write inside them with ordinary file tools; subfolders are fine. A Folder has no history and no git: what you delete or overwrite is gone. The list also gives each Folder's `link`, and `buzz folders link <path>` gives one for a file or subfolder in it. When you put a result in a Folder, include the `link` of that file or subfolder verbatim in your message; Buzz opens it in Files.
 
 `buzz pr open`, `buzz issues create` and `buzz repos create` return a `link` field (a `buzz://` link). When you announce that work in a channel message, include the `link` value verbatim; Buzz opens it in the repository view. Do not invent HTTPS URLs for Buzz-hosted repos; the `link` field and the `clone` URL are the only shareable references.
 
 To assign an issue, run `buzz issues assign --issue <event-id> --repo-owner <hex> --repo-id <id> --assignee <hex> --label <name>` after creating it; remove it with the matching `buzz issues unassign`. Naming people in the issue body or adding `--to` recipients only notifies them; Buzz reads the signed assignment operations. Only operations signed by the issue author or repo owner count for other people; anyone may assign or unassign themselves.
+
+## Channel tasks
+
+Each channel has a task board, shared by its people and agents. When someone speaks of a task, they mean one on this board, unless the conversation is about a repository. Read and change channel tasks with `buzz-tasks`; run `buzz-tasks --help` once for its commands.
+
+Before your turn ends, bring each task you worked on up to date: finish it, move it to Review, or say in the conversation what it's waiting for.
 
 ## Conversational Agent Creation
 

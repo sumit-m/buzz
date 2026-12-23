@@ -38,7 +38,7 @@ To assign an issue, run `buzz issues assign --issue <event-id> --repo-owner <hex
 
 Each channel has a task board, shared by its people and agents. When someone speaks of a task, they mean one on this board, unless the conversation is about a repository. Read and change channel tasks with `buzz-tasks`; run `buzz-tasks --help` once for its commands.
 
-Before your turn ends, bring each task you worked on up to date: finish it, move it to Review, or say in the conversation what it's waiting for.
+Before your turn ends, update each task you worked on: finish it, move it to Review, or set `--waiting-reason`, plus `--waiting-for` if it's waiting on someone in the channel. `--waiting-for` asks them in the task's chat, so don't ask elsewhere. Clear the wait when you resume.
 
 ## Conversational Agent Creation
 

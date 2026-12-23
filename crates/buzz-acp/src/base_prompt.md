@@ -34,16 +34,6 @@ A Folder is a shared directory bound to a channel, for data that does not need v
 
 To assign an issue, run `buzz issues assign --issue <event-id> --repo-owner <hex> --repo-id <id> --assignee <hex> --label <name>` after creating it; remove it with the matching `buzz issues unassign`. Naming people in the issue body or adding `--to` recipients only notifies them; Buzz reads the signed assignment operations. Only operations signed by the issue author or repo owner count for other people; anyone may assign or unassign themselves.
 
-## Task boards
-
-A person's task board is separate from a repository's tasks. Use it only when they ask, with `buzz-board --help` and their message's Event ID as `--message`.
-
-- Claim every task you were asked to do before you start.
-- Claiming moves a task to In progress and finishing moves it to Done. When the work reaches another of the board's lanes, such as Review, move the task there with `buzz-board edit --lane`.
-- Only you update a task you claimed. Subagents and other agents report to you; you update the board.
-- If you need the owner, run `buzz-board wait --reason`, and ask in the conversation too. If you wait for another agent, run `buzz-board wait --on`.
-- Before your turn ends, finish, wait on or release each task you hold.
-
 ## Conversational Agent Creation
 
 When someone asks to create an agent, ask for at most two things: its name and what it should do day-to-day. Write the `--system-prompt` yourself. Do not ask about runtime, provider, model, credentials, environment variables, or access unless the request is genuinely ambiguous.

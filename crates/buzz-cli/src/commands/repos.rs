@@ -547,6 +547,7 @@ pub async fn dispatch(
             owner,
             repos_dir,
         } => cmd_clone_repo(client, &id, owner.as_deref(), repos_dir.as_deref()).await,
+        ReposCmd::Link { path } => cmd_repo_link(client.relay_url(), &path),
         ReposCmd::Bind { id, channel } => cmd_bind_repo(client, &id, &channel).await,
         ReposCmd::DefaultBranch(command) => {
             super::repo_default_branch::dispatch(command, client).await

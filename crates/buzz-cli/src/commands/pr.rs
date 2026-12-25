@@ -1,9 +1,12 @@
 use crate::client::BuzzClient;
+use crate::commands::messages::attach_files;
 use crate::commands::with_git_provenance;
 use crate::error::CliError;
 use crate::validate::{
     read_file_or_stdin, read_or_stdin, sdk_err, validate_hex64, validate_repo_id,
 };
+use nostr::{EventBuilder, Tag};
+
 use buzz_sdk::{GitPrUpdateMeta, GitPullRequestMeta, GitRepoCoord, GitStatusMeta};
 
 fn read_optional_body(body: Option<&str>, body_file: Option<&str>) -> Result<String, CliError> {
@@ -15,6 +18,16 @@ fn read_optional_body(body: Option<&str>, body_file: Option<&str>) -> Result<Str
         (None, Some(path)) => read_file_or_stdin(path),
         (None, None) => Ok(String::new()),
     }
+}
+
+/// LOCAL DIVERGENCE (sumit-m/buzz): files on a pull request, as on a message.
+fn with_files(builder: EventBuilder, tags: &[Vec<String>]) -> Result<EventBuilder, CliError> {
+    let tags = tags
+        .iter()
+        .map(Tag::parse)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| CliError::Other(format!("attachment tag: {e}")))?;
+    Ok(builder.tags(tags))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -34,6 +47,7 @@ pub async fn cmd_open_pr(
     to: &[String],
     channel: Option<&str>,
     revision_of: Option<&str>,
+    files: &[String],
 ) -> Result<(), CliError> {
     validate_hex64(repo_owner)?;
     validate_repo_id(repo_id)?;
@@ -72,9 +86,11 @@ pub async fn cmd_open_pr(
         revision_of: revision_of.map(str::to_string),
     };
 
-    let builder = with_git_provenance(
+    let (content, file_tags) = attach_files(client, &content, files).await?;
+    let builder = with_git_provenance(with_files(
         buzz_sdk::build_git_pull_request(&repo, &content, &meta).map_err(sdk_err)?,
-    )?;
+        &file_tags,
+    )?)?;
     let event = client.sign_event(builder).await?;
     let event_id = event.id.to_hex();
     let resp = client.submit_event(event).await?;
@@ -99,6 +115,7 @@ pub async fn cmd_update_pr(
     merge_base: Option<&str>,
     euc: Option<&str>,
     to: &[String],
+    files: &[String],
 ) -> Result<(), CliError> {
     validate_hex64(repo_owner)?;
     validate_repo_id(repo_id)?;
@@ -123,9 +140,11 @@ pub async fn cmd_update_pr(
         merge_base: merge_base.map(str::to_string),
     };
 
-    let builder = with_git_provenance(
+    let (content, file_tags) = attach_files(client, &content, files).await?;
+    let builder = with_git_provenance(with_files(
         buzz_sdk::build_git_pr_update(&repo, &content, &meta).map_err(sdk_err)?,
-    )?;
+        &file_tags,
+    )?)?;
     let event = client.sign_event(builder).await?;
     let resp = client.submit_event(event).await?;
     println!("{resp}");
@@ -260,6 +279,7 @@ pub async fn dispatch(cmd: crate::PrCmd, client: &BuzzClient) -> Result<(), CliE
             to,
             channel,
             revision_of,
+            files,
         } => {
             cmd_open_pr(
                 client,
@@ -277,6 +297,7 @@ pub async fn dispatch(cmd: crate::PrCmd, client: &BuzzClient) -> Result<(), CliE
                 &to,
                 channel.as_deref(),
                 revision_of.as_deref(),
+                &files,
             )
             .await
         }
@@ -292,6 +313,7 @@ pub async fn dispatch(cmd: crate::PrCmd, client: &BuzzClient) -> Result<(), CliE
             merge_base,
             euc,
             to,
+            files,
         } => {
             cmd_update_pr(
                 client,
@@ -306,6 +328,7 @@ pub async fn dispatch(cmd: crate::PrCmd, client: &BuzzClient) -> Result<(), CliE
                 merge_base.as_deref(),
                 euc.as_deref(),
                 &to,
+                &files,
             )
             .await
         }

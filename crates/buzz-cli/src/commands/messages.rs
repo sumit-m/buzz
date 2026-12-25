@@ -1425,22 +1425,7 @@ pub async fn cmd_send_message(
     let mention_pubkeys = tagged?;
 
     // Upload files and build imeta tags
-    let mut media_tags: Vec<Vec<String>> = Vec::new();
-    let mut media_content = String::new();
-    for file_path in &p.files {
-        let desc = client.upload_file(file_path).await?;
-        let name = attachment_name(file_path);
-        let mut tag = crate::client::build_imeta_tag(&desc);
-        tag.push(format!("filename {name}"));
-        media_tags.push(tag);
-        media_content.push('\n');
-        media_content.push_str(&attachment_markdown(&name, &desc));
-    }
-    let final_content = if media_content.is_empty() {
-        p.content.clone()
-    } else {
-        format!("{}{media_content}", p.content)
-    };
+    let (final_content, media_tags) = attach_files(client, &p.content, &p.files).await?;
 
     // Build thread ref if replying. `--reply-to` is the immediate parent; the
     // thread root is derived from the parent's NIP-10 tags via the relay.
@@ -1848,6 +1833,28 @@ pub async fn dispatch(
             cmd_vote_on_post(client, &event, &direction).await
         }
     }
+}
+
+/// Uploads `files` and attaches them to `content`: the text with a line for
+/// each, as clients without attachments show it, and the `imeta` tags.
+/// LOCAL DIVERGENCE (sumit-m/buzz): its own function, for pull requests too.
+pub(crate) async fn attach_files(
+    client: &BuzzClient,
+    content: &str,
+    files: &[String],
+) -> Result<(String, Vec<Vec<String>>), CliError> {
+    let mut content = content.to_string();
+    let mut tags = Vec::with_capacity(files.len());
+    for file_path in files {
+        let desc = client.upload_file(file_path).await?;
+        let name = attachment_name(file_path);
+        let mut tag = crate::client::build_imeta_tag(&desc);
+        tag.push(format!("filename {name}"));
+        tags.push(tag);
+        content.push('\n');
+        content.push_str(&attachment_markdown(&name, &desc));
+    }
+    Ok((content, tags))
 }
 
 /// A file's name as relay filename metadata takes it: its basename with

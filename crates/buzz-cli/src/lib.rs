@@ -2597,6 +2597,9 @@ pub enum PrCmd {
         /// Root patch event id this PR revises
         #[arg(long)]
         revision_of: Option<String>,
+        /// Attach file(s) — uploads and includes as imeta tags
+        #[arg(long = "file")]
+        files: Vec<String>,
     },
     /// Update a git pull request tip (NIP-34 kind:1619)
     Update {
@@ -2633,6 +2636,9 @@ pub enum PrCmd {
         /// Additional recipient pubkey(s) — can be specified multiple times
         #[arg(long = "to")]
         to: Vec<String>,
+        /// Attach file(s) — uploads and includes as imeta tags
+        #[arg(long = "file")]
+        files: Vec<String>,
     },
     /// Read everything that happened to a pull request: review comments,
     /// approvals, change requests, and its current status.

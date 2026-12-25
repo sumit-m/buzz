@@ -146,7 +146,9 @@ pub(crate) fn repositories_section(channel_id: Uuid) -> String {
     // came back without going looking for it.
     section.push_str(concat!(
         "Opening a pull request: add whoever asked as a reviewer, with the ",
-        "`Requested by` pubkey from <context> as `pr open --to`.",
+        "`Requested by` pubkey from <context> as `pr open --to`. To show a screenshot, a ",
+        "report or another file with a pull request, attach it with `--file <path>` on ",
+        "`buzz pr open` or `buzz pr update`.",
     ));
     crate::prompt_framing::semantic_section("repositories", &section)
 }
@@ -252,9 +254,10 @@ mod tests {
         );
         assert!(
             // Raised from 1_800 for the Codebase/Default-repository sentence and the
-            // per-repository issue form. Still a ceiling: the next addition has to
-            // argue for itself the same way.
-            section.len() < 2_100,
+            // per-repository issue form, from 2_100 for `--file`, which nothing else
+            // tells an agent it can use on a pull request. Still a ceiling: the next
+            // addition has to argue for itself the same way.
+            section.len() < 2_250,
             "section is {} bytes; every channel with a repository pays for this",
             section.len()
         );

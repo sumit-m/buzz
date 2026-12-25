@@ -328,7 +328,9 @@ async fn submit_project(
 ///
 /// The relay remains authoritative for timestamp drift: a sufficiently future
 /// head can require a timestamp that the relay will temporarily reject.
-fn next_timestamp(head: &Event, now: Timestamp) -> Result<Timestamp, CliError> {
+///
+/// LOCAL DIVERGENCE (sumit-m/buzz): `pub(crate)` for `repos` updates.
+pub(crate) fn next_timestamp(head: &Event, now: Timestamp) -> Result<Timestamp, CliError> {
     let after_head = head
         .created_at
         .as_secs()

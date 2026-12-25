@@ -5,7 +5,7 @@ use buzz_core::{
 use nostr::{Event, EventBuilder, Tag, Timestamp};
 
 use crate::client::BuzzClient;
-use crate::commands::parse_write_response;
+use crate::commands::{parse_write_response, projects::next_timestamp};
 use crate::error::CliError;
 use crate::validate::validate_repo_id;
 
@@ -100,6 +100,7 @@ enum RepoChange {
 fn build_updated_repo_announcement(
     existing: &Event,
     change: RepoChange,
+    read_at: Timestamp,
 ) -> Result<EventBuilder, CliError> {
     let repo_id = repo_id_from_event(existing)?;
     // What to strip beyond `auth` (always stripped), and what to append.
@@ -147,16 +148,14 @@ fn build_updated_repo_announcement(
         ))
     })?;
 
-    // Advance only the observed head. Using wall-clock time here would let a
-    // delayed writer leapfrog an intervening update and silently erase metadata.
-    let next_created_at = existing
-        .created_at
-        .as_secs()
-        .checked_add(1)
-        .ok_or_else(|| CliError::Other("repository timestamp cannot be advanced".into()))?;
+    // LOCAL DIVERGENCE (sumit-m/buzz): dated when the head was read, not one
+    // second after the head: the relay refuses events over 15 minutes old. A
+    // delayed writer still sorts before an update made since its read, and
+    // `send_repo_update` reads the head again.
+    let created_at = next_timestamp(existing, read_at)?;
     buzz_sdk::build_repo_announcement_with_tags(repo_id, &existing.content, tags)
         .map_err(|error| CliError::Other(format!("failed to build repository update: {error}")))
-        .map(|builder| builder.custom_created_at(Timestamp::from(next_created_at)))
+        .map(|builder| builder.custom_created_at(created_at))
 }
 
 fn protection_rules_json(event: &Event) -> Result<serde_json::Value, CliError> {
@@ -191,17 +190,40 @@ fn protection_rules_json(event: &Event) -> Result<serde_json::Value, CliError> {
     }))
 }
 
+const CHANGED_CONCURRENTLY: &str =
+    "repository changed concurrently; fetch the latest rules and retry";
+
 fn validate_write_response(raw: &str) -> Result<String, CliError> {
-    parse_write_response(
-        raw,
-        "repository changed concurrently; fetch the latest rules and retry",
-    )
+    parse_write_response(raw, CHANGED_CONCURRENTLY)
 }
 
-async fn submit_repo_update(client: &BuzzClient, builder: EventBuilder) -> Result<(), CliError> {
-    let event = client.sign_event(builder).await?;
-    let raw = client.submit_event(event).await?;
-    println!("{}", validate_write_response(&raw)?);
+/// Refuses an update built from `read` once `head` is another announcement.
+fn ensure_unchanged(read: &Event, head: Option<&Event>) -> Result<(), CliError> {
+    match head {
+        Some(head) if head.id == read.id => Ok(()),
+        _ => Err(CliError::Conflict(CHANGED_CONCURRENTLY.into())),
+    }
+}
+
+/// Signs and sends an update of `read`. Signing can wait on the desktop app,
+/// so the head is read again after it.
+async fn send_repo_update(
+    client: &BuzzClient,
+    read: &Event,
+    builder: EventBuilder,
+) -> Result<String, CliError> {
+    let update = client.sign_event(builder).await?;
+    let head = fetch_own_repo_announcement(client, repo_id_from_event(read)?).await?;
+    ensure_unchanged(read, head.as_ref())?;
+    validate_write_response(&client.submit_event(update).await?)
+}
+
+async fn submit_repo_update(
+    client: &BuzzClient,
+    read: &Event,
+    builder: EventBuilder,
+) -> Result<(), CliError> {
+    println!("{}", send_repo_update(client, read, builder).await?);
     Ok(())
 }
 
@@ -392,10 +414,11 @@ async fn cmd_protect_set(
         no_delete,
         require_patch,
     )?;
+    let read_at = Timestamp::now();
     let event = current_repo(client, repo_id).await?;
     let builder =
-        build_updated_repo_announcement(&event, RepoChange::SetProtection(Box::new(tag)))?;
-    submit_repo_update(client, builder).await
+        build_updated_repo_announcement(&event, RepoChange::SetProtection(Box::new(tag)), read_at)?;
+    submit_repo_update(client, &event, builder).await
 }
 
 async fn cmd_protect_remove(
@@ -405,6 +428,7 @@ async fn cmd_protect_remove(
 ) -> Result<(), CliError> {
     RefPattern::parse(ref_pattern)
         .map_err(|error| CliError::Usage(format!("invalid ref pattern: {error}")))?;
+    let read_at = Timestamp::now();
     let event = current_repo(client, repo_id).await?;
     if !event
         .tags
@@ -418,8 +442,9 @@ async fn cmd_protect_remove(
     let builder = build_updated_repo_announcement(
         &event,
         RepoChange::RemoveProtection(ref_pattern.to_string()),
+        read_at,
     )?;
-    submit_repo_update(client, builder).await
+    submit_repo_update(client, &event, builder).await
 }
 
 /// Bind (or rebind) a repository to a channel.
@@ -432,9 +457,13 @@ async fn cmd_protect_remove(
 /// (issue #3527) just gains the tag, which pins it. The UUID is checked for
 /// shape here; channel existence and roles are the relay's.
 async fn cmd_bind_repo(client: &BuzzClient, repo_id: &str, channel: &str) -> Result<(), CliError> {
+    let read_at = Timestamp::now();
     let event = current_repo(client, repo_id).await?;
-    let builder =
-        build_updated_repo_announcement(&event, RepoChange::BindChannel(channel.to_string()))?;
+    let builder = build_updated_repo_announcement(
+        &event,
+        RepoChange::BindChannel(channel.to_string()),
+        read_at,
+    )?;
     let bound = event
         .tags
         .iter()
@@ -447,18 +476,13 @@ async fn cmd_bind_repo(client: &BuzzClient, repo_id: &str, channel: &str) -> Res
             event.pubkey.to_hex()
         );
         let moved = super::governance::bind(&repo, channel, client).await?;
-        let event = client.sign_event(builder).await?;
-        let republished = match client.submit_event(event).await {
-            Ok(raw) => validate_write_response(&raw).map(drop),
-            Err(error) => Err(error),
-        };
-        if let Err(error) = republished {
+        if let Err(error) = send_repo_update(client, &event, builder).await {
             eprintln!("warning: the repository moved, but its announcement still names the old channel: {error}");
         }
         println!("{moved}");
         return Ok(());
     }
-    submit_repo_update(client, builder).await
+    submit_repo_update(client, &event, builder).await
 }
 
 pub async fn dispatch(
@@ -561,8 +585,11 @@ mod tests {
 
     use super::{
         build_create_announcement, build_protection_tag, build_updated_repo_announcement,
-        protection_rules_json, validate_write_response, RepoChange,
+        ensure_unchanged, protection_rules_json, validate_write_response, RepoChange,
     };
+
+    /// The second the tests' announcements were made.
+    const READ_AT: Timestamp = Timestamp::from_secs(100);
 
     fn signed_repo(tags: Vec<Tag>, content: &str, created_at: u64) -> nostr::Event {
         EventBuilder::new(Kind::Custom(30617), content)
@@ -574,6 +601,40 @@ mod tests {
 
     fn tag(parts: &[&str]) -> Tag {
         Tag::parse(parts.iter().copied()).expect("valid test tag")
+    }
+
+    #[test]
+    fn update_of_an_old_announcement_is_dated_when_it_was_read() {
+        let hours_later = Timestamp::from_secs(100 + 6 * 3600);
+        for change in [
+            RepoChange::SetProtection(Box::new(tag(&[
+                "buzz-protect",
+                "refs/heads/main",
+                "no-delete",
+            ]))),
+            RepoChange::RemoveProtection("refs/heads/main".into()),
+            RepoChange::BindChannel(uuid::Uuid::new_v4().to_string()),
+        ] {
+            let existing = signed_repo(vec![tag(&["d", "demo"])], "", 100);
+            let updated = build_updated_repo_announcement(&existing, change, hours_later)
+                .expect("build update")
+                .sign_with_keys(&Keys::generate())
+                .expect("sign update");
+            assert_eq!(updated.created_at, hours_later);
+        }
+    }
+
+    #[test]
+    fn update_is_refused_once_the_repository_changed_after_it_was_read() {
+        let read = signed_repo(vec![tag(&["d", "demo"])], "", 100);
+        let newer = signed_repo(vec![tag(&["d", "demo"])], "", 101);
+        assert!(ensure_unchanged(&read, Some(&read)).is_ok());
+        for head in [Some(&newer), None] {
+            assert!(matches!(
+                ensure_unchanged(&read, head),
+                Err(crate::error::CliError::Conflict(_))
+            ));
+        }
     }
 
     #[test]
@@ -597,6 +658,7 @@ mod tests {
         let updated = build_updated_repo_announcement(
             &existing,
             RepoChange::SetProtection(Box::new(replacement)),
+            READ_AT,
         )
         .expect("build update")
         .sign_with_keys(&Keys::generate())
@@ -659,6 +721,7 @@ mod tests {
         let updated = build_updated_repo_announcement(
             &existing,
             RepoChange::RemoveProtection("refs/heads/main".into()),
+            READ_AT,
         )
         .expect("build removal")
         .sign_with_keys(&Keys::generate())
@@ -696,6 +759,7 @@ mod tests {
         let error = build_updated_repo_announcement(
             &existing,
             RepoChange::SetProtection(Box::new(replacement)),
+            READ_AT,
         )
         .expect_err("malformed existing rule must fail closed");
 
@@ -722,6 +786,7 @@ mod tests {
         let error = build_updated_repo_announcement(
             &existing,
             RepoChange::SetProtection(Box::new(replacement)),
+            READ_AT,
         )
         .expect_err("the 51st rule must be rejected");
 
@@ -790,11 +855,14 @@ mod tests {
             100,
         );
 
-        let updated =
-            build_updated_repo_announcement(&existing, RepoChange::BindChannel(channel.clone()))
-                .expect("build bind update")
-                .sign_with_keys(&Keys::generate())
-                .expect("sign bind update");
+        let updated = build_updated_repo_announcement(
+            &existing,
+            RepoChange::BindChannel(channel.clone()),
+            READ_AT,
+        )
+        .expect("build bind update")
+        .sign_with_keys(&Keys::generate())
+        .expect("sign bind update");
 
         assert_eq!(updated.content, "repository content");
         assert_eq!(updated.created_at.as_secs(), 101);
@@ -830,11 +898,14 @@ mod tests {
         let channel = uuid::Uuid::new_v4().to_string();
         let existing = signed_repo(vec![tag(&["d", "demo"])], "", 10);
 
-        let updated =
-            build_updated_repo_announcement(&existing, RepoChange::BindChannel(channel.clone()))
-                .expect("build bind update")
-                .sign_with_keys(&Keys::generate())
-                .expect("sign bind update");
+        let updated = build_updated_repo_announcement(
+            &existing,
+            RepoChange::BindChannel(channel.clone()),
+            READ_AT,
+        )
+        .expect("build bind update")
+        .sign_with_keys(&Keys::generate())
+        .expect("sign bind update");
 
         assert!(updated
             .tags
@@ -846,9 +917,12 @@ mod tests {
     fn bind_channel_rejects_malformed_uuid() {
         let existing = signed_repo(vec![tag(&["d", "demo"])], "", 10);
 
-        let error =
-            build_updated_repo_announcement(&existing, RepoChange::BindChannel("nope".into()))
-                .expect_err("malformed channel id must not build an update");
+        let error = build_updated_repo_announcement(
+            &existing,
+            RepoChange::BindChannel("nope".into()),
+            READ_AT,
+        )
+        .expect_err("malformed channel id must not build an update");
 
         assert!(matches!(error, crate::error::CliError::Usage(_)));
     }

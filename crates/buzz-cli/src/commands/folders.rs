@@ -70,6 +70,12 @@ fn plain(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
+/// What Files leaves out: names starting with a dot, but for the directory
+/// that holds a Folder's skills (buzz-web, `plugins/files/paths.ts`).
+fn is_hidden(name: &str) -> bool {
+    name.starts_with('.') && name != ".agents"
+}
+
 /// The channel's Folders in this community, by name. An unparsable list is
 /// an error, not an empty one.
 fn list_in(
@@ -133,10 +139,10 @@ fn link_in(registry: &str, relay: &str, root: &Path, target: &Path) -> Result<St
     {
         return Err(outside());
     }
-    if rest.iter().any(|part| part.starts_with('.')) {
-        return Err(CliError::Usage(
-            "Buzz does not show names that start with a dot, so they have no link".into(),
-        ));
+    if let Some(hidden) = rest.iter().find(|part| is_hidden(part)) {
+        return Err(CliError::Usage(format!(
+            "Buzz does not show `{hidden}` in Files, so it has no link"
+        )));
     }
     let path = rest.join("/");
     Ok(link_to(
@@ -244,8 +250,13 @@ mod tests {
         let home = root.path().join("buzz.example.org");
         let art = home.join("art");
         std::fs::create_dir_all(art.join("a & b")).unwrap();
+        std::fs::create_dir_all(art.join(".agents/skills/titles")).unwrap();
         std::fs::create_dir_all(home.join("unlisted")).unwrap();
-        for file in ["a & b/50% + (final) é.png", ".hidden"] {
+        for file in [
+            "a & b/50% + (final) é.png",
+            ".agents/skills/titles/SKILL.md",
+            ".hidden",
+        ] {
             std::fs::write(art.join(file), "").unwrap();
         }
         std::fs::write(root.path().join("secret"), "").unwrap();
@@ -266,6 +277,10 @@ mod tests {
         assert_eq!(
             link(art.join("a & b/50% + (final) é.png")).unwrap(),
             "&route.folder=art&route.file=a%20%26%20b%2F50%25%20%2B%20%28final%29%20%C3%A9.png"
+        );
+        assert_eq!(
+            link(art.join(".agents/skills/titles/SKILL.md")).unwrap(),
+            "&route.folder=art&route.file=.agents%2Fskills%2Ftitles%2FSKILL.md"
         );
         for refused in [
             art.join(".hidden"),

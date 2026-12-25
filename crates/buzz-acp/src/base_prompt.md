@@ -34,6 +34,8 @@ When someone asks you to save a skill, put it in `.agents/skills/` of the reposi
 
 `buzz pr open`, `buzz issues create` and `buzz repos create` return a `link` field (a `buzz://` link). When you announce that work in a channel message, include the `link` value verbatim; Buzz opens it in the repository view. Do not invent HTTPS URLs for Buzz-hosted repos; the `link` field and the `clone` URL are the only shareable references.
 
+When you point someone to a file or folder in a repository, include the `link` that `buzz repos link <path>` gives, with its path in your checkout. It works for what is on the default branch. For work under review, give the review's link instead.
+
 To assign an issue, run `buzz issues assign --issue <event-id> --repo-owner <hex> --repo-id <id> --assignee <hex> --label <name>` after creating it; remove it with the matching `buzz issues unassign`. Naming people in the issue body or adding `--to` recipients only notifies them; Buzz reads the signed assignment operations. Only operations signed by the issue author or repo owner count for other people; anyone may assign or unassign themselves.
 
 ## Channel tasks

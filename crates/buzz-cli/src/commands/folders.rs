@@ -17,7 +17,7 @@ const DEFAULT_ROOT: &str = "/srv/buzz-folders";
 
 /// The web client's Files page, which opens these links (buzz-web,
 /// `plugins/files/page.ts`).
-const FILES_PAGE: &str = "buzz://plugin?id=buzz-web.files&page=files";
+pub(super) const FILES_PAGE: &str = "buzz://plugin?id=buzz-web.files&page=files";
 
 #[derive(Deserialize)]
 struct Registry {
@@ -38,17 +38,19 @@ pub struct Folder {
     pub link: String,
 }
 
+/// A value in such a link.
+pub(super) fn encoded(text: &str) -> String {
+    url::form_urlencoded::byte_serialize(text.as_bytes())
+        .collect::<String>()
+        .replace('+', "%20")
+}
+
 /// The Files page's address for the Folder and, inside it, a directory (`path`,
 /// ending in `/`) or a file.
 fn link_to(folder: &str, inside: Option<(&str, String)>) -> String {
-    let encode = |text: &str| {
-        url::form_urlencoded::byte_serialize(text.as_bytes())
-            .collect::<String>()
-            .replace('+', "%20")
-    };
-    let mut link = format!("{FILES_PAGE}&route.folder={}", encode(folder));
+    let mut link = format!("{FILES_PAGE}&route.folder={}", encoded(folder));
     if let Some((key, path)) = inside {
-        link.push_str(&format!("&route.{key}={}", encode(&path)));
+        link.push_str(&format!("&route.{key}={}", encoded(&path)));
     }
     link
 }

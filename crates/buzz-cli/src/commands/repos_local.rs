@@ -1,9 +1,13 @@
 //! LOCAL DIVERGENCE (sumit-m/buzz): this fork's additions to `buzz repos`:
-//! the channel-scoped, compact listing, `repos state` and `repos clone`.
+//! the channel-scoped, compact listing, `repos state`, `repos clone` and
+//! `repos link`.
 //! A child of upstream's `repos` module, which names it once, so its code
 //! calls these by name and these use its private helpers.
 
+use std::path::Path;
+
 use super::*;
+use crate::commands::folders::{encoded, FILES_PAGE};
 
 /// The one-line warning that turns a misleading empty listing into a
 /// self-correcting one, or `None` when the result is unambiguous.
@@ -431,6 +435,84 @@ pub async fn cmd_clone_repo(
     Ok(())
 }
 
+/// Owner and id of the repository a checkout's `origin` names on this relay.
+fn hosted_repo<'a>(relay_url: &str, origin: &'a str) -> Option<(&'a str, &'a str)> {
+    let base = format!("{}/git/", crate::client::normalize_relay_url(relay_url));
+    let start = origin.get(..base.len())?;
+    let (owner, id) = origin[base.len()..].split_once('/')?;
+    let id = id.trim_end_matches('/');
+    let id = id.strip_suffix(".git").unwrap_or(id);
+    (start.eq_ignore_ascii_case(&base)
+        && crate::validate::validate_hex64(owner).is_ok()
+        && validate_repo_id(id).is_ok())
+    .then_some((owner, id))
+}
+
+/// The link of what `target` is on its repository's default branch. Other
+/// branches are refused: they are deleted once merged, and the link with them.
+fn repo_link(relay_url: &str, target: &Path) -> Result<String, CliError> {
+    let shown = target.display();
+    let found = target
+        .canonicalize()
+        .map_err(|e| CliError::Usage(format!("`{shown}`: {e}")))?;
+    let folder = if found.is_dir() {
+        found.as_path()
+    } else {
+        found.parent().unwrap_or(&found)
+    };
+    let folder = folder.to_string_lossy();
+    let git = |args: &[&str]| run_git(&[&["-C", &folder], args].concat());
+    let outside = || {
+        CliError::Usage(format!(
+            "`{shown}` is not in a checkout of a repository on this relay"
+        ))
+    };
+    let origin = git(&["remote", "get-url", "origin"]).map_err(|_| outside())?;
+    let (owner, id) = hosted_repo(relay_url, &origin).ok_or_else(outside)?;
+    let top = git(&["rev-parse", "--show-toplevel"]).map_err(|_| outside())?;
+    let path = found
+        .strip_prefix(&top)
+        .map_err(|_| outside())?
+        .to_str()
+        .ok_or_else(|| CliError::Usage("the path is not valid UTF-8".into()))?;
+    let head = git(&["symbolic-ref", "refs/remotes/origin/HEAD"]).map_err(|_| {
+        CliError::Other(
+            "this checkout does not know the default branch; run \
+             `git remote set-head origin --auto` in it, then try again"
+                .into(),
+        )
+    })?;
+    if git(&[
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        &format!("{head}:{path}"),
+    ])
+    .is_err()
+    {
+        let branch = head.trim_start_matches("refs/remotes/origin/");
+        return Err(CliError::Usage(format!(
+            "`{path}` is not on the default branch, {branch}; after a merge, fetch first. \
+             For work under review, give the review's link"
+        )));
+    }
+    let mut link = format!(
+        "{FILES_PAGE}&route.owner={}&route.dtag={id}",
+        owner.to_ascii_lowercase()
+    );
+    if !path.is_empty() {
+        link.push_str(&format!("&route.path={}", encoded(path)));
+    }
+    Ok(link)
+}
+
+/// `buzz repos link <path>`: `{link}`, as `buzz folders link` gives one.
+pub fn cmd_repo_link(relay_url: &str, target: &Path) -> Result<(), CliError> {
+    let link = repo_link(relay_url, target)?;
+    println!("{}", serde_json::json!({ "link": link }));
+    Ok(())
+}
+
 /// Run git, mapping a failure to the CLI's error vocabulary.
 ///
 /// Auth is inherited from the environment: Buzz Desktop already sets
@@ -550,6 +632,41 @@ mod tests {
         let bare = serde_json::json!({ "pubkey": OTHER_PK, "tags": [["d", "repo"]] });
         let compact = compact_repo(&bare, None, RELAY, Some("develop")).expect("projection");
         assert_eq!(compact["branch"], serde_json::json!("develop"));
+    }
+
+    #[test]
+    fn links_what_is_on_the_default_branch_of_a_repository_here() {
+        let root = tempfile::tempdir().unwrap();
+        let checkout = root.path().join("notes");
+        std::fs::create_dir_all(checkout.join("a & b")).unwrap();
+        for file in ["a & b/50% + é.md", "draft.md"] {
+            std::fs::write(checkout.join(file), file).unwrap();
+        }
+        let git = |args: &[&str]| {
+            let at = ["-C", checkout.to_str().unwrap()];
+            run_git(&[&at, args].concat()).unwrap()
+        };
+        git(&["init", "--quiet"]);
+        git(&["add", "a & b"]);
+        let who = ["-c", "user.name=Ann", "-c", "user.email=ann@example.org"];
+        git(&[&who[..], &["commit", "--quiet", "-m", "one"]].concat());
+        git(&["update-ref", "refs/remotes/origin/trunk", "HEAD"]);
+        let head = "refs/remotes/origin/HEAD";
+        git(&["symbolic-ref", head, "refs/remotes/origin/trunk"]);
+        let hosted = format!("{RELAY}/git/{OTHER_PK}/notes");
+        git(&["remote", "add", "origin", &hosted]);
+
+        let link = |path: &str| repo_link("ws://127.0.0.1:3000/", &checkout.join(path));
+        let page = format!("{FILES_PAGE}&route.owner={OTHER_PK}&route.dtag=notes");
+        assert_eq!(link("").unwrap(), page);
+        assert_eq!(
+            link("a & b/50% + é.md").unwrap(),
+            format!("{page}&route.path=a%20%26%20b%2F50%25%20%2B%20%C3%A9.md")
+        );
+        assert!(link("draft.md").unwrap_err().to_string().contains("trunk"));
+        assert!(link("none.md").is_err());
+        git(&["remote", "set-url", "origin", "https://example.org/o/notes"]);
+        assert!(link("a & b").is_err());
     }
 
     /// An announcement with no `d` tag is malformed; skip it rather than

@@ -75,7 +75,10 @@ pub(crate) fn folders_section(channel_id: Uuid) -> String {
         "This channel has Folders bound to it. When saving, reading or looking for files \
          for this channel, or concluding that a file isn't here, look in them.\n\n\
          `buzz --format compact folders list --channel {channel_id}` names them and gives \
-         each one's path. Use the paths it prints; don't guess them."
+         each one's path. Use the paths it prints; don't guess them.\n\n\
+         The first time you touch a Folder in this session, read its root AGENTS.md if it has \
+         one. AGENTS.md is that Folder's own instructions to you — follow them. It may also \
+         index procedures kept under `.agents/skills/`."
     );
     crate::prompt_framing::semantic_section("folders", &section)
 }

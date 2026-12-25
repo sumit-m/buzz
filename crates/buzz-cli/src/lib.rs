@@ -2202,6 +2202,12 @@ pub enum ReposCmd {
         #[arg(long, env = "BUZZ_REPOS_DIR")]
         repos_dir: Option<String>,
     },
+    /// Get the `buzz://` link of a file or folder that is on its repository's
+    /// default branch.
+    Link {
+        /// Its path in a checkout
+        path: std::path::PathBuf,
+    },
     /// Bind (or rebind) one of your repositories to a channel.
     ///
     /// The relay authorizes clone/fetch/push by membership in the bound
@@ -3688,6 +3694,7 @@ mod tests {
                 "grant",
                 "grants",
                 "labels",
+                "link",
                 "list",
                 "protect",
                 "receipts",
@@ -3775,7 +3782,7 @@ mod tests {
             ("projects", 8),
             ("raw", 2),
             ("reactions", 3),
-            ("repos", 15),
+            ("repos", 16),
             ("gov", 2),
             ("social", 7),
             ("upload", 1),

@@ -15,7 +15,7 @@ use buzz_core::tenant::CommunityId;
 use buzz_db::workflow::RunCause;
 use buzz_db::Scope;
 
-use crate::AgentMentions;
+use crate::{ActionSinkError, AgentMentions};
 use evalexpr::HashMapContext;
 use nostr::ToBech32;
 use serde_json::Value as JsonValue;
@@ -431,10 +431,12 @@ pub fn resolve_step_templates(
             text,
             channel,
             reply_in_thread,
+            reply_to,
         } => Ok(SendMessage {
             text: t(text)?,
             channel: t_opt(channel)?,
             reply_in_thread: *reply_in_thread,
+            reply_to: reply_to.clone(),
         }),
         SendDm { to, text } => {
             // Recheck stored definitions too: a workflow saved before recipient
@@ -646,6 +648,7 @@ pub async fn dispatch_action(
                     text,
                     channel,
                     reply_in_thread,
+                    reply_to: named,
                 } => {
                     // Look up workflow metadata for destination validation and
                     // attribution, scoped to the run's community — the same run/workflow
@@ -695,7 +698,7 @@ pub async fn dispatch_action(
                         }
                         Some(trigger_ctx.message_id.as_str())
                     } else {
-                        None
+                        named.as_deref()
                     };
 
                     info!(
@@ -715,9 +718,10 @@ pub async fn dispatch_action(
                             ));
                         }
                     };
-                    let sent = engine
-                        .action_sink()?
-                        .send_message(
+                    let sink = engine.action_sink()?;
+                    let signer = event_signer(wf_run.cause.as_ref());
+                    let post = |reply_to: Option<&str>| {
+                        sink.send_message(
                             community_id,
                             &channel_id,
                             text,
@@ -725,10 +729,18 @@ pub async fn dispatch_action(
                             withheld_reasons.is_empty(),
                             &owner_pubkey_hex,
                             reply_to,
-                            event_signer(wf_run.cause.as_ref()).as_deref(),
+                            signer.as_deref(),
                         )
-                        .await
-                        .map_err(WorkflowError::from)?;
+                    };
+                    let sent = match post(reply_to).await {
+                        // LOCAL DIVERGENCE: a timer whose message was deleted
+                        // still goes off, in the channel.
+                        Err(ActionSinkError::InvalidInput(_)) if named.is_some() => {
+                            post(None).await
+                        }
+                        sent => sent,
+                    }
+                    .map_err(WorkflowError::from)?;
 
                     let mut output = serde_json::json!({
                         "sent": true,
@@ -1787,6 +1799,7 @@ mod tests {
                 text: "hi {{trigger.author}}".to_owned(),
                 channel: None,
                 reply_in_thread: true,
+                reply_to: None,
             },
         };
         let resolved = resolve_step_templates(&step, &ctx, &HashMap::new()).unwrap();

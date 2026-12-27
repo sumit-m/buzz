@@ -105,6 +105,11 @@ pub enum ActionDef {
         /// carry a triggering event to reply to.
         #[serde(default)]
         reply_in_thread: bool,
+        /// LOCAL DIVERGENCE: the id of a message in the channel to reply to in
+        /// its thread, for triggers that carry no message, such as a timer's.
+        /// Not a template: a trigger's text can't choose the thread.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<String>,
     },
     /// Send a direct message to a user.
     SendDm {
@@ -210,6 +215,26 @@ impl WorkflowDef {
             }
             if let ActionDef::SendDm { to, .. } = &step.action {
                 validate_dm_recipient(to)?;
+            }
+            // LOCAL DIVERGENCE: `reply_to` names a message.
+            if let ActionDef::SendMessage {
+                reply_to: Some(message),
+                reply_in_thread,
+                ..
+            } = &step.action
+            {
+                if message.len() != 64 || !message.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return Err(WorkflowError::InvalidDefinition(format!(
+                        "step '{}': reply_to must be a message's id, 64 hex characters",
+                        step.id
+                    )));
+                }
+                if *reply_in_thread {
+                    return Err(WorkflowError::InvalidDefinition(format!(
+                        "step '{}': use either reply_to or reply_in_thread, not both",
+                        step.id
+                    )));
+                }
             }
             if !seen_ids.insert(step.id.as_str()) {
                 return Err(WorkflowError::InvalidDefinition(format!(
@@ -578,6 +603,32 @@ mod tests {
         // Explicit `false` on a schedule trigger is fine — no message needed.
         let yaml = "name: OK\ntrigger:\n  on: schedule\n  cron: '0 9 * * 1-5'\nsteps:\n  - id: s1\n    action: send_message\n    text: hi\n    reply_in_thread: false\n";
         parse_yaml(yaml).expect("reply_in_thread: false on schedule should be valid");
+    }
+
+    #[test]
+    fn reply_to_names_a_message_on_any_trigger() {
+        let with = |options: &str| {
+            parse_yaml(&format!(
+                "name: Timer\ntrigger:\n  on: schedule\n  cron: '0 0 9 5 1 * 2027'\nsteps:\n  - id: wake\n    action: send_message\n    text: hi\n{options}"
+            ))
+        };
+        let id = "ab".repeat(32);
+        let (def, _) = with(&format!("    reply_to: {id}\n")).expect("a timer may name a message");
+        assert!(matches!(
+            &def.steps[0].action,
+            ActionDef::SendMessage { reply_to: Some(message), .. } if *message == id
+        ));
+        for refused in [
+            "    reply_to: \"{{trigger.text}}\"\n".to_owned(),
+            "    reply_to: abc\n".to_owned(),
+        ] {
+            let error = with(&refused).unwrap_err().to_string();
+            assert!(error.contains("reply_to"), "{error}");
+        }
+        let both = format!(
+            "name: Both\ntrigger:\n  on: message_posted\nsteps:\n  - id: s1\n    action: send_message\n    text: hi\n    reply_in_thread: true\n    reply_to: {id}\n"
+        );
+        assert!(parse_yaml(&both).is_err());
     }
 
     #[test]

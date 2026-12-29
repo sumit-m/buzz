@@ -13,6 +13,8 @@ use crate::validate::validate_repo_id;
 #[path = "repos_local.rs"]
 mod local;
 use local::*;
+#[path = "repos_files.rs"]
+pub mod files;
 
 fn parse_events(json: &str) -> Result<Vec<Event>, CliError> {
     serde_json::from_str(json)
@@ -547,6 +549,8 @@ pub async fn dispatch(
             owner,
             repos_dir,
         } => cmd_clone_repo(client, &id, owner.as_deref(), repos_dir.as_deref()).await,
+        ReposCmd::Ls { args, folder } => files::cmd_ls(client, &args, folder.as_deref()).await,
+        ReposCmd::Cat { args, path } => files::cmd_cat(client, &args, &path).await,
         ReposCmd::Link { path } => cmd_repo_link(client.relay_url(), &path),
         ReposCmd::Bind { id, channel } => cmd_bind_repo(client, &id, &channel).await,
         ReposCmd::DefaultBranch(command) => {

@@ -2202,6 +2202,20 @@ pub enum ReposCmd {
         #[arg(long, env = "BUZZ_REPOS_DIR")]
         repos_dir: Option<String>,
     },
+    /// List a repository's files without cloning it, one folder at a time.
+    Ls {
+        #[command(flatten)]
+        args: commands::repos::files::RepoFilesArgs,
+        /// Folder to list. Defaults to the top one.
+        folder: Option<String>,
+    },
+    /// Print a file from a repository without cloning it.
+    Cat {
+        #[command(flatten)]
+        args: commands::repos::files::RepoFilesArgs,
+        /// Path of the file in the repository
+        path: String,
+    },
     /// Get the `buzz://` link of a file or folder that is on its repository's
     /// default branch.
     Link {
@@ -3686,6 +3700,7 @@ mod tests {
             names(&cmd, "repos"),
             vec![
                 "bind",
+                "cat",
                 "clone",
                 "create",
                 "default-branch",
@@ -3696,6 +3711,7 @@ mod tests {
                 "labels",
                 "link",
                 "list",
+                "ls",
                 "protect",
                 "receipts",
                 "revoke",
@@ -3782,7 +3798,7 @@ mod tests {
             ("projects", 8),
             ("raw", 2),
             ("reactions", 3),
-            ("repos", 16),
+            ("repos", 18),
             ("gov", 2),
             ("social", 7),
             ("upload", 1),

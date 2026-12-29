@@ -102,8 +102,12 @@ pub(super) fn proc_net_tcp_uid(table: &str, server: u16, client: u16) -> Option<
     table.lines().skip(1).find_map(|line| {
         let cols: Vec<&str> = line.split_whitespace().collect();
         (cols.get(1) == Some(&local.as_str()) && cols.get(2) == Some(&remote.as_str()))
-            .then(|| cols.get(7)?.parse().ok())
+            // LOCAL DIVERGENCE (sumit-m/buzz): until the provider accepts the
+            // connection no process holds it: inode 0, listed under user 0.
+            // That is missing proof, not another user.
+            .then(|| cols.get(9).filter(|inode| **inode != "0"))
             .flatten()
+            .and_then(|_| cols.get(7)?.parse().ok())
     })
 }
 

@@ -1578,9 +1578,15 @@ pub(crate) mod tests {
         let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
            0: 0100007F:1004 00000000:0000 0A 00000000:00000000 00:00000000 00000000   501        0 1\n\
            1: 0100007F:1004 0100007F:C350 01 00000000:00000000 00:00000000 00000000   502        0 2\n\
-           2: 0100007F:C350 0100007F:1004 01 00000000:00000000 00:00000000 00000000   501        0 3\n";
+           2: 0100007F:C350 0100007F:1004 01 00000000:00000000 00:00000000 00000000   501        0 3\n\
+           3: 0100007F:1004 0100007F:C352 01 00000000:00000000 00:00000000 00000000     0        0 0\n";
         assert_eq!(proc_net_tcp_uid(table, 0x1004, 0xC350), Some(502));
         assert_eq!(proc_net_tcp_uid(table, 0x1004, 0xC351), None);
+        assert_eq!(
+            proc_net_tcp_uid(table, 0x1004, 0xC352),
+            None,
+            "not accepted yet"
+        );
     }
 
     #[test]

@@ -1645,6 +1645,39 @@ impl BuzzClient {
         .await
     }
 
+    /// LOCAL DIVERGENCE (sumit-m/buzz): GET from the web client's file server
+    /// (`path`), with a proof for the repository at `git_path`.
+    pub async fn get_repository_files(
+        &self,
+        path: &str,
+        git_path: &str,
+    ) -> Result<bytes::Bytes, CliError> {
+        let git_url = format!("{}{git_path}", self.relay_url);
+        let proof = Proof::Nip98 {
+            method: "GET",
+            url: &git_url,
+            body: None,
+        };
+        let request = self.http.get(format!("{}{path}", self.relay_url));
+        let resp = self.authorize(request, proof).await?.send().await?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(resp.bytes().await?);
+        }
+        let body = resp.text().await.unwrap_or_default();
+        let message = extract_relay_message_field(&body);
+        Err(match (status.as_u16(), message) {
+            (404, Some(message)) => CliError::NotFound(message),
+            (404, None) => CliError::Other("this relay has no file server to read from".into()),
+            // The relay refuses a repository outside your channels, and the
+            // file server says only that its git failed.
+            (502, _) => CliError::NotFound(
+                "the relay refused this repository: you may not be in its channel".into(),
+            ),
+            (status, _) => self.relay_error(status, body),
+        })
+    }
+
     async fn handle_response(&self, resp: reqwest::Response) -> Result<String, CliError> {
         if !resp.status().is_success() {
             let status = resp.status().as_u16();

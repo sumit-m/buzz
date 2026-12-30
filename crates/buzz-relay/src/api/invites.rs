@@ -90,6 +90,30 @@ pub struct MintInviteRequest {
     /// membership. Only valid with `never_expires`.
     #[serde(default)]
     pub confirm_never_expires: bool,
+    /// LOCAL DIVERGENCE (sumit-m/buzz): the community role the invite gives,
+    /// `member` (the default) or `guest`.
+    #[serde(default)]
+    pub role: InviteRole,
+}
+
+/// LOCAL DIVERGENCE (sumit-m/buzz): the roles an invite can give.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum InviteRole {
+    /// A member of the community.
+    #[default]
+    Member,
+    /// A guest, who only reads.
+    Guest,
+}
+
+impl InviteRole {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Member => "member",
+            Self::Guest => buzz_db::guests::GUEST,
+        }
+    }
 }
 
 pub(crate) fn validate_mint_request(
@@ -489,6 +513,7 @@ async fn mint_invite_inner(
             &sender_hex,
             expiry,
             max_uses,
+            request.role.as_str(),
         )
         .await
         .map_err(map_mint_error)?;
@@ -629,21 +654,29 @@ async fn claim_invite_authed(
             buzz_db::relay_invite::ClaimOutcome::Joined { .. }
                 | buzz_db::relay_invite::ClaimOutcome::AlreadyMember { .. }
         ) {
+            // LOCAL DIVERGENCE (sumit-m/buzz): the person may be a guest now.
+            state.invalidate_restrictions(&tenant);
             finish_committed_claim(&tenant, state, &claimer_hex, write.snapshot, joined).await;
         }
+        let role = state
+            .db
+            .get_relay_member(Scope::Home(tenant.community()), &claimer_hex)
+            .await
+            .map_err(|e| internal_error(&format!("claimed role lookup: {e}")))?
+            .map_or_else(|| "member".to_owned(), |member| member.role);
         return match write.outcome.outcome {
             buzz_db::relay_invite::ClaimOutcome::Joined { .. } => Ok(Json(serde_json::json!({
                 "status": "joined",
                 "community_id": tenant.community().to_string(),
                 "host": tenant.host(),
-                "role": "member",
+                "role": role,
             }))),
             buzz_db::relay_invite::ClaimOutcome::AlreadyMember { .. } => {
                 Ok(Json(serde_json::json!({
                     "status": "already_member",
                     "community_id": tenant.community().to_string(),
                     "host": tenant.host(),
-                    "role": "member",
+                    "role": role,
                 })))
             }
             buzz_db::relay_invite::ClaimOutcome::Expired => {

@@ -260,7 +260,10 @@ impl ChannelMembershipLocks<'_> {
         sqlx::query(concat!(
             r#"
             INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by)
-            VALUES ($1, $2, $3, 'member'::member_role, $4)
+            VALUES ($1, $2, $3, "#,
+            // LOCAL DIVERGENCE (sumit-m/buzz): a guest stays one.
+            super::guests::channel_role_sql!("$3"),
+            r#", $4)
             ON CONFLICT (community_id, channel_id, pubkey) DO UPDATE SET
                 sync_modified_at = CASE WHEN channel_members.removed_at IS NOT NULL
                     OR (channel_members.role::text IS DISTINCT FROM EXCLUDED.role::text
@@ -1083,6 +1086,10 @@ async fn put_members_on(
     .map(|row| Ok((row.try_get("pubkey")?, row.try_get("role")?)))
     .collect::<Result<_>>()?;
 
+    // LOCAL DIVERGENCE (sumit-m/buzz): a guest of the community is a guest in every channel.
+    let keys: Vec<Vec<u8>> = targets.iter().map(|t| t.pubkey.to_vec()).collect();
+    let guests = super::guests::guests_among(tx.conn(), community_id, &keys).await?;
+
     // Owners gained (+) or lost (-) by the decisions so far, against the count
     // before this call, which is read only if a demotion needs it.
     let mut owner_delta: i64 = 0;
@@ -1123,6 +1130,16 @@ async fn put_members_on(
                 target_role: current_role.as_deref(),
                 requested: target.requested,
             }) {
+                // LOCAL DIVERGENCE (sumit-m/buzz): see `guests` above.
+                Ok(role) if guests.contains(target.pubkey) => {
+                    if current_role.is_some() && role != MemberRole::Guest {
+                        decided.push(Err(DbError::AccessDenied(
+                            super::guests::PROMOTION_REFUSAL.to_string(),
+                        )));
+                        continue;
+                    }
+                    MemberRole::Guest
+                }
                 Ok(role) => role,
                 Err(denial) => {
                     decided.push(Err(DbError::AccessDenied(

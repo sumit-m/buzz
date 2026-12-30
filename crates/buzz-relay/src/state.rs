@@ -480,6 +480,9 @@ struct ConnEntry {
     grace_limit: u8,
     /// Lifecycle control used by `disconnect_nip_fi` for the denial transition.
     community_control: CommunityConnectionControl,
+    /// LOCAL DIVERGENCE (sumit-m/buzz): the reader is a guest of the
+    /// community. Fixed for the connection: a role change ends it.
+    guest: AtomicBool,
 }
 
 /// Community-scoped lifecycle registry shared by every long-lived socket type.
@@ -997,6 +1000,7 @@ impl ConnectionManager {
                 admitted: AtomicBool::new(false),
                 grace_limit,
                 community_control,
+                guest: AtomicBool::new(false),
             },
         );
         // Insert-then-check pairs with drain_all's store-then-iterate: either
@@ -1105,6 +1109,24 @@ impl ConnectionManager {
             proven.as_deref()?,
         )?;
         Some((entry.community_id, grant))
+    }
+
+    /// LOCAL DIVERGENCE (sumit-m/buzz): record that `conn_id` reads as a guest.
+    pub(crate) fn set_guest(&self, conn_id: Uuid) {
+        if let Some(entry) = self.connections.get(&conn_id) {
+            entry.guest.store(true, Ordering::Release);
+        }
+    }
+
+    /// LOCAL DIVERGENCE (sumit-m/buzz): the key of `conn_id` when it reads as
+    /// a guest.
+    pub(crate) fn guest(&self, conn_id: Uuid) -> Option<nostr::PublicKey> {
+        let entry = self.connections.get(&conn_id)?;
+        if !entry.guest.load(Ordering::Acquire) {
+            return None;
+        }
+        let pubkey = entry.authenticated_pubkey.read().ok()?;
+        nostr::PublicKey::from_slice(pubkey.as_deref()?).ok()
     }
 
     /// Mark `conn_id` admitted, once AUTH has succeeded.
@@ -1948,6 +1970,9 @@ pub struct AppState {
             buzz_db::moderation::RestrictionState,
         >,
     >,
+    // LOCAL DIVERGENCE (sumit-m/buzz): whether a person is a guest of the
+    // community, dropped together with `restriction_cache`.
+    guest_cache: Arc<crate::fenced_cache::FencedCache<(CommunityId, Vec<u8>), bool>>,
     /// Normalized request host → community, from the row-zero host binding
     /// ([`crate::tenant::bind_community`]). Only mapped hosts are cached, and
     /// an entry is served only for [`TENANT_HOST_CACHE_MAX_AGE`] after its
@@ -2320,6 +2345,16 @@ impl AppState {
                     "buzz_restriction_cache_misses_total",
                 ),
             )),
+            // LOCAL DIVERGENCE (sumit-m/buzz): see `is_guest_cached`.
+            guest_cache: Arc::new(crate::fenced_cache::FencedCache::new(
+                100_000,
+                RESTRICTION_CACHE_MAX_AGE,
+                shared_read_wait,
+                (
+                    "buzz_guest_cache_hits_total",
+                    "buzz_guest_cache_misses_total",
+                ),
+            )),
             tenant_host_cache: Arc::new(crate::host_cache::HostCache::new()),
             tenant_host_reads: Arc::new(crate::shared_reads::SharedReads::new(
                 10_000,
@@ -2545,6 +2580,22 @@ impl AppState {
             .await
     }
 
+    /// LOCAL DIVERGENCE (sumit-m/buzz): whether `pubkey` is a guest of the
+    /// community, cached as [`Self::restriction_state_cached`] is and dropped
+    /// with it ([`Self::invalidate_restrictions`]).
+    pub async fn is_guest_cached(
+        &self,
+        community_id: CommunityId,
+        pubkey: &[u8],
+    ) -> Result<bool, buzz_db::DbError> {
+        self.guest_cache
+            .get((community_id, pubkey.to_vec()), || {
+                self.db
+                    .is_community_guest_read_at(Scope::Home(community_id), pubkey)
+            })
+            .await
+    }
+
     /// Drop the community's cached restriction rows on this pod and, best
     /// effort, on every other pod. Call after every ban, unban, timeout or
     /// untimeout write commits, and after an agent's owner is recorded.
@@ -2562,6 +2613,8 @@ impl AppState {
     /// Fences every read in flight, so none refills a pre-write row.
     pub(crate) fn invalidate_restrictions_local(&self, community_id: CommunityId) {
         self.restriction_cache
+            .invalidate_if(move |(entry_community, _)| *entry_community == community_id);
+        self.guest_cache
             .invalidate_if(move |(entry_community, _)| *entry_community == community_id);
     }
 

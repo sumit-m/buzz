@@ -437,6 +437,23 @@ pub(crate) async fn upload_blob(
         return membership_denial(e, strictness).into_response();
     }
 
+    // LOCAL DIVERGENCE (sumit-m/buzz): guests only read.
+    match state
+        .is_guest_cached(ctx.tenant.community(), auth_event.pubkey.as_bytes())
+        .await
+    {
+        Ok(false) => {}
+        Ok(true) => {
+            slot.finish(AuthResult::Denied(crate::access::AuthReason::Restricted));
+            return crate::api::api_error(
+                StatusCode::FORBIDDEN,
+                crate::handlers::guests::READ_ONLY,
+            )
+            .into_response();
+        }
+        Err(e) => return crate::api::internal_error(&e.to_string()).into_response(),
+    }
+
     // Post-admission: rate limit and concurrency permit.
     if upload_rate_limited(&state, ctx.tenant.community(), &auth_event.pubkey) {
         metrics::counter!("buzz_media_upload_rejections_total", "reason" => "rate_limit")

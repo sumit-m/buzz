@@ -417,7 +417,10 @@ async fn find_or_create_dm(
         sqlx::query(concat!(
         r#"
             INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by)
-            VALUES ($1, $2, $3, 'member', $4)
+            VALUES ($1, $2, $3, "#,
+            // LOCAL DIVERGENCE (sumit-m/buzz): a guest stays one.
+            super::guests::channel_role_sql!("$3"),
+            r#", $4)
             ON CONFLICT (community_id, channel_id, pubkey) DO UPDATE SET
                 sync_modified_at = CASE WHEN channel_members.removed_at IS NOT NULL THEN clock_timestamp() ELSE channel_members.sync_modified_at END,
                 "#,
@@ -835,7 +838,10 @@ pub async fn grow_dm(
         sqlx::query(concat!(
             r#"
             INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by)
-            VALUES ($1, $2, $3, 'member', $4)
+            VALUES ($1, $2, $3, "#,
+            // LOCAL DIVERGENCE (sumit-m/buzz): a guest stays one.
+            super::guests::channel_role_sql!("$3"),
+            r#", $4)
             ON CONFLICT (community_id, channel_id, pubkey) DO UPDATE SET
                 sync_modified_at = clock_timestamp(),
                 "#,

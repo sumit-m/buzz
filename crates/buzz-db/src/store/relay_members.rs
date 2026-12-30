@@ -258,6 +258,10 @@ async fn add_relay_member_with_pending(
     .execute(tx.conn())
     .await?;
     let added = result.rows_affected() > 0;
+    // LOCAL DIVERGENCE (sumit-m/buzz): someone who returns as a guest reads only.
+    if added && role == super::guests::GUEST {
+        super::guests::align_channel_roles(tx.conn(), community, pubkey, role).await?;
+    }
     commit_membership_write(tx, added, added, relay_keypair).await
 }
 
@@ -512,7 +516,9 @@ pub async fn update_relay_member_role(
     .await?;
     crate::relay_invite::lock_admission(tx.conn(), community).await?;
     let result = sqlx::query(
-        "UPDATE relay_members SET role = $1, updated_at = now() \
+        // LOCAL DIVERGENCE (sumit-m/buzz): a guest holds no grants.
+        "UPDATE relay_members SET role = $1, updated_at = now(), \
+         grants = CASE WHEN $1 = 'guest' THEN '{}' ELSE grants END \
          WHERE community_id = $2 AND pubkey = $3 AND role <> 'owner'",
     )
     .bind(new_role)
@@ -521,6 +527,10 @@ pub async fn update_relay_member_role(
     .execute(tx.conn())
     .await?;
     let updated = result.rows_affected() > 0;
+    // LOCAL DIVERGENCE (sumit-m/buzz): channel roles follow into and out of `guest`.
+    if updated {
+        super::guests::align_channel_roles(tx.conn(), community, pubkey, new_role).await?;
+    }
     if updated && !is_admin(Some(new_role.to_owned())) {
         crate::relay_invite::revoke_former_admin_invites(
             tx.conn(),

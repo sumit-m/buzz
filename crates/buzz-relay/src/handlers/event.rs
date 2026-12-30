@@ -346,6 +346,13 @@ async fn deliver_fanout_matches(
             },
         };
         delivered += to_send.len();
+        // LOCAL DIVERGENCE (sumit-m/buzz): guests see less.
+        let (guests, to_send): (Vec<_>, Vec<_>) = to_send
+            .into_iter()
+            .partition(|found| state.conn_manager.guest(found.conn_id()).is_some());
+        for found in guests {
+            drop_count += send_to_guest(state, stored, found);
+        }
         let frames = fanout_frame_cache(to_send.iter().map(FanoutMatch::sub_id), json);
         drop_count += send_fanout_frames(state, &to_send, &frames);
     })
@@ -355,6 +362,29 @@ async fn deliver_fanout_matches(
         return Err(err);
     }
     Ok((delivered, drop_count))
+}
+
+/// LOCAL DIVERGENCE (sumit-m/buzz): send a guest the event as they see it, if
+/// they see it at all.
+fn send_to_guest(state: &AppState, stored: &StoredEvent, found: FanoutMatch) -> u32 {
+    let Some(guest) = state.conn_manager.guest(found.conn_id()) else {
+        return 0;
+    };
+    let Some(filters) = state
+        .sub_registry
+        .get_filters(found.conn_id(), found.sub_id())
+    else {
+        return 0;
+    };
+    let view = super::guests::GuestView::new(guest, &filters, &state.relay_keypair);
+    let Some(shown) = view.show(&stored.event) else {
+        return 0;
+    };
+    let Ok(json) = serde_json::to_string(shown.as_ref()) else {
+        return 0;
+    };
+    let frames = fanout_frame_cache([found.sub_id()], &json);
+    send_fanout_frames(state, std::slice::from_ref(&found), &frames)
 }
 
 /// Access lookups [`gate_addressed_recipients`] runs at once.

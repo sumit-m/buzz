@@ -106,6 +106,11 @@ async fn authorize_workflow_read(
         .admit_member(membership)
         .map_err(|e| e.into_response())?;
 
+    // LOCAL DIVERGENCE (sumit-m/buzz): runs are not for guests.
+    crate::handlers::guests::refuse_guest(state, &tenant, &caller.pubkey)
+        .await
+        .map_err(|e| e.into_response())?;
+
     // A workflow the caller cannot read answers exactly like a missing one, so
     // the response never reveals which workflow IDs exist.
     let not_found = || api_error(StatusCode::NOT_FOUND, "workflow not found").into_response();

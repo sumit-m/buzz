@@ -1925,9 +1925,28 @@ async fn query_events_authed(
         .admit_member(membership)
         .map_err(IntoResponse::into_response)?;
 
-    query_member_events(state, tenant, body, caller)
+    // LOCAL DIVERGENCE (sumit-m/buzz): guests see less.
+    let guest = crate::handlers::guests::is_guest(state, tenant, &pubkey)
         .await
-        .map_err(IntoResponse::into_response)
+        .map_err(IntoResponse::into_response)?;
+    if guest {
+        let raw: Vec<Value> = serde_json::from_slice(body).unwrap_or_default();
+        if !crate::handlers::guests::guest_may_query(&raw) {
+            return Err(
+                api_error(StatusCode::FORBIDDEN, crate::handlers::guests::READ_ONLY)
+                    .into_response(),
+            );
+        }
+    }
+    let Json(answer) = query_member_events(state, tenant, body, caller)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    if guest {
+        return crate::handlers::guests::limit_answer(state, pubkey, body, answer)
+            .map(Json)
+            .map_err(IntoResponse::into_response);
+    }
+    Ok(Json(answer))
 }
 
 /// The rest of [`query_events_authed`], once the caller is admitted as a relay member.
@@ -2723,6 +2742,10 @@ async fn count_events_authed(
         .admit_member(membership)
         .map_err(IntoResponse::into_response)?;
 
+    // LOCAL DIVERGENCE (sumit-m/buzz): a count tells a guest who is there.
+    crate::handlers::guests::refuse_guest(state, tenant, &pubkey)
+        .await
+        .map_err(IntoResponse::into_response)?;
     count_member_events(state, tenant, body, caller)
         .await
         .map_err(IntoResponse::into_response)

@@ -215,7 +215,10 @@ pub async fn mint_relay_invite(
     expiry: InviteExpiry,
     max_uses: Option<i32>,
 ) -> Result<MintedInvite> {
-    mint(pool, community, created_by, expiry, max_uses, false).await
+    mint(
+        pool, community, created_by, expiry, max_uses, "member", false,
+    )
+    .await
 }
 
 /// Like [`mint_relay_invite`], but refuses with
@@ -230,8 +233,9 @@ pub async fn mint_relay_invite_as_admin(
     created_by: &str,
     expiry: InviteExpiry,
     max_uses: Option<i32>,
+    role: &str,
 ) -> Result<MintedInvite> {
-    mint(pool, community, created_by, expiry, max_uses, true).await
+    mint(pool, community, created_by, expiry, max_uses, role, true).await
 }
 
 async fn mint(
@@ -240,6 +244,8 @@ async fn mint(
     created_by: &str,
     expiry: InviteExpiry,
     max_uses: Option<i32>,
+    // LOCAL DIVERGENCE (sumit-m/buzz): the role the invite gives, `member` or `guest`.
+    role: &str,
     require_admin: bool,
 ) -> Result<MintedInvite> {
     validate_mint_inputs(expiry, max_uses)?;
@@ -279,8 +285,8 @@ async fn mint(
     let invite_id = buzz_core::new_row_id();
     sqlx::query(
         "INSERT INTO relay_invites \
-         (id, community_id, token_hash, max_uses, expires_at, created_by, legacy_admission) \
-         VALUES ($1, $2, $3, $4, $5, $6, false)",
+         (id, community_id, token_hash, max_uses, expires_at, created_by, legacy_admission, role) \
+         VALUES ($1, $2, $3, $4, $5, $6, false, $7)",
     )
     .bind(invite_id)
     .bind(community.as_uuid())
@@ -288,6 +294,7 @@ async fn mint(
     .bind(max_uses)
     .bind(expires_at)
     .bind(created_by)
+    .bind(role)
     .execute(tx.conn())
     .await?;
     tx.commit().await?;
@@ -620,7 +627,7 @@ pub async fn claim_relay_invite_with_owner(
     // `FOR UPDATE` serializes concurrent claims so exactly one claimant wins
     // the final slot, while admission serializes issuer/owner restriction changes.
     let row = sqlx::query(
-        "SELECT id, max_uses, use_count, expires_at, created_by, revoked_at, legacy_admission \
+        "SELECT id, max_uses, use_count, expires_at, created_by, revoked_at, legacy_admission, role \
          FROM relay_invites \
          WHERE community_id = $1 AND token_hash = $2 \
          FOR UPDATE",
@@ -637,6 +644,7 @@ pub async fn claim_relay_invite_with_owner(
     };
 
     let invite_id: uuid::Uuid = invite.try_get("id")?;
+    let role: String = invite.try_get("role")?;
     let max_uses: Option<i32> = invite.try_get("max_uses")?;
     let use_count: i32 = invite.try_get("use_count")?;
     // `None` never expires; revocation and use limits still apply below.
@@ -791,15 +799,20 @@ pub async fn claim_relay_invite_with_owner(
 
     let inserted = sqlx::query(
         "INSERT INTO relay_members (community_id, pubkey, role, added_by, auto_join_pending) \
-         VALUES ($1, $2, 'member', 'invite', gen_random_uuid()) \
+         VALUES ($1, $2, $3, 'invite', gen_random_uuid()) \
          ON CONFLICT (community_id, pubkey) DO NOTHING",
     )
     .bind(community.as_uuid())
     .bind(claimer_pubkey)
+    .bind(&role)
     .execute(tx.conn())
     .await?
     .rows_affected()
         > 0;
+    // LOCAL DIVERGENCE (sumit-m/buzz): someone who returns as a guest reads only.
+    if inserted && role == super::guests::GUEST {
+        super::guests::align_channel_roles(tx.conn(), community, claimer_pubkey, &role).await?;
+    }
 
     if let Some(version) = policy_version {
         // When the insert above hit a conflict, the member row is another
@@ -878,9 +891,10 @@ impl Db {
         created_by: &str,
         expiry: InviteExpiry,
         max_uses: Option<i32>,
+        role: &str,
     ) -> Result<MintedInvite> {
         let community = scope.home_key()?;
-        mint_relay_invite_as_admin(&self.pool, community, created_by, expiry, max_uses).await
+        mint_relay_invite_as_admin(&self.pool, community, created_by, expiry, max_uses, role).await
     }
 
     /// Claim an invite and persist caller-verified ownership atomically.

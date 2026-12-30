@@ -5,7 +5,7 @@
 CREATE TABLE relay_members (
     community_id UUID NOT NULL,
     pubkey      TEXT NOT NULL,
-    role        TEXT NOT NULL CHECK (role IN ('owner', 'admin', 'member')),
+    role        TEXT NOT NULL CHECK (role IN ('owner', 'admin', 'member', 'guest')),
     added_by    TEXT,
     auto_join_pending UUID,
     -- Community grants (such as maintainer) set with kind:9034.

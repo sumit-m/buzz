@@ -91,10 +91,12 @@ pub mod git_land;
 pub mod git_repo;
 /// Channels missing their relay-signed discovery events (kinds 39000–39002).
 pub mod group_discovery;
+/// LOCAL DIVERGENCE (sumit-m/buzz): guests of a community.
+pub mod guests;
+/// Compact viewer membership projections.
 /// Deployment-wide leader election over session advisory locks.
 pub mod leader_lock;
 pub mod media_backfill;
-/// Compact viewer membership projections.
 pub mod membership_snapshot;
 /// Community moderation: reports, bans/timeouts, audit actions.
 pub mod moderation;

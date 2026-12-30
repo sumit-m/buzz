@@ -118,6 +118,7 @@ fn invite_json(invite: &InviteSummary, now: chrono::DateTime<chrono::Utc>) -> Va
     serde_json::json!({
         "id": invite.id,
         "created_by": invite.created_by,
+        "role": invite.role,
         "created_at": invite.created_at.timestamp(),
         "expires_at": invite.expires_at.map(|at| at.timestamp()),
         "max_uses": invite.max_uses,

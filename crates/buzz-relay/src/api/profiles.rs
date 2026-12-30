@@ -101,6 +101,13 @@ async fn search_inner(
     let (tenant, pubkey) =
         bridge::authenticate_member_post(&state, &slot, &headers, SEARCH_PATH, &body).await?;
     let (query, limit, page) = parse_request(&body).map_err(IntoResponse::into_response)?;
+    // LOCAL DIVERGENCE (sumit-m/buzz): guests don't search for people.
+    if crate::handlers::guests::is_guest(&state, &tenant, &pubkey)
+        .await
+        .map_err(IntoResponse::into_response)?
+    {
+        return Ok(Json(Value::Array(Vec::new())));
+    }
 
     // Verified profiles count only where this community advertises them.
     let verified_by = crate::verified_profiles::discovery(&state, &tenant)

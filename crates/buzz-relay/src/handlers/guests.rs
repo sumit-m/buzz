@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use axum::http::StatusCode;
 use axum::Json;
+use buzz_core::channel::channel_type_from_group_state_tags;
 use buzz_core::filter::filters_match;
 use buzz_core::kind::{
     event_kind_u32, KIND_AGENT_PRESENCE, KIND_AGENT_PROFILE, KIND_CHANNEL_PINS, KIND_DELETION,
@@ -25,6 +26,7 @@ use serde_json::Value;
 use tracing::warn;
 use uuid::Uuid;
 
+use super::groups::is_group;
 use super::ingest::IngestError;
 use super::side_effects::{emit_group_discovery_events, emit_membership_notification};
 use crate::state::AppState;
@@ -83,6 +85,9 @@ impl<'a> GuestView<'a> {
     /// The event as the guest sees it, or `None` when it is hidden.
     pub(crate) fn show<'e>(&self, event: &'e Event) -> Option<Cow<'e, Event>> {
         let kind = event_kind_u32(event);
+        if is_people_group(kind, event) {
+            return None;
+        }
         match kind {
             KIND_NIP29_GROUP_MEMBERS | KIND_NIP29_GROUP_ADMINS | KIND_NIP43_MEMBERSHIP_LIST => {
                 self.own_line(event).map(Cow::Owned)
@@ -152,6 +157,17 @@ impl<'a> GuestView<'a> {
 
 fn channel_of(event: &Event) -> Option<Uuid> {
     event.tags.identifier()?.parse().ok()
+}
+
+/// A named list of people, which the relay lets the whole community read.
+fn is_people_group(kind: u32, event: &Event) -> bool {
+    matches!(
+        kind,
+        KIND_NIP29_GROUP_METADATA
+            | KIND_NIP29_GROUP_ADMINS
+            | KIND_NIP29_GROUP_MEMBERS
+            | KIND_NIP29_GROUP_ROLES
+    ) && channel_type_from_group_state_tags(event.tags.iter()).is_some_and(is_group)
 }
 
 fn in_channel(kind: u32, event: &Event) -> bool {
@@ -498,6 +514,26 @@ mod tests {
             assert!(view.show(&notice(hidden)).is_none(), "{hidden}");
         }
         assert!(view.show(&notice("topic_changed")).is_some());
+    }
+
+    #[test]
+    fn groups_of_people_are_hidden_and_channels_shown() {
+        let (relay, guest) = (Keys::generate(), Keys::generate());
+        let me = guest.public_key().to_hex();
+        let filters = filter(serde_json::json!({}));
+        let view = GuestView::new(guest.public_key(), &filters, &relay);
+        for kind in [
+            KIND_NIP29_GROUP_METADATA,
+            KIND_NIP29_GROUP_ADMINS,
+            KIND_NIP29_GROUP_MEMBERS,
+            KIND_NIP29_GROUP_ROLES,
+        ] {
+            for (channel_type, shown) in [("group", false), ("stream", true)] {
+                let tags: &[&[&str]] = &[&["d", CHANNEL], &["t", channel_type], &["p", &me]];
+                let state = event(&relay, kind, tags, "");
+                assert_eq!(view.show(&state).is_some(), shown, "{kind} {channel_type}");
+            }
+        }
     }
 
     #[test]

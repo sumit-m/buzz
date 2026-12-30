@@ -99,6 +99,12 @@ pub async fn handle_count(
             return;
         }
     };
+    // LOCAL DIVERGENCE (sumit-m/buzz): a count tells a guest who is there.
+    if state.conn_manager.guest(conn.conn_id).is_some() {
+        conn.send(RelayMessage::closed(&sub_id, super::guests::READ_ONLY));
+        access.deny("guest");
+        return;
+    }
     // Narrow to the token's channel scope, mirroring the WS REQ handler. Without
     // this, a scoped token would COUNT events in channels outside its scope via
     // the no-channel-filter SQL pushdown below (which counts every accessible

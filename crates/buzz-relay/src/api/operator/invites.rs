@@ -76,6 +76,7 @@ pub async fn mint_community_invite(
         max_uses: request.max_uses,
         never_expires: request.never_expires,
         confirm_never_expires: request.confirm_never_expires,
+        role: Default::default(),
     })
     .map_err(|error| with_code(error, "invalid_request"))?;
     let community = CommunityId::from_uuid(request.community_id);
@@ -117,7 +118,7 @@ pub async fn mint_community_invite(
     // invite minted while an archive lands cannot be claimed while archived.
     let invite = state
         .db
-        .mint_relay_invite_as_admin(Scope::Home(community), &actor, expiry, max_uses)
+        .mint_relay_invite_as_admin(Scope::Home(community), &actor, expiry, max_uses, "member")
         .await
         .map_err(|error| match error {
             buzz_db::DbError::InviteIssuerNotAdmin => {

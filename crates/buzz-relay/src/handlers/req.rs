@@ -833,6 +833,10 @@ pub async fn handle_admitted_req(
                 if !event_visible_to_reader(&stored.event, &pubkey_bytes) {
                     continue;
                 }
+                // LOCAL DIVERGENCE (sumit-m/buzz): guests see less.
+                let Some(shown) = shown_to(&state, conn_id, filter, &stored.event) else {
+                    continue;
+                };
 
                 // Dedup AFTER acceptance — an event that fails filter A's constraints
                 // must remain eligible for filter B (NIP-01 OR semantics).
@@ -840,7 +844,7 @@ pub async fn handle_admitted_req(
                     continue;
                 }
 
-                let msg = RelayMessage::event(&sub_id, &stored.event);
+                let msg = RelayMessage::event(&sub_id, &shown);
                 let queued = if addressed {
                     super::close::send_if_owner_or_end_connection(
                         &sub_id,
@@ -1057,6 +1061,23 @@ pub(crate) fn build_search_channel_scope_filter(
     } else {
         ChannelScope::Channels(ids)
     })
+}
+
+/// LOCAL DIVERGENCE (sumit-m/buzz): `event` as the reader on `conn_id` sees
+/// it; for everyone but guests that is the event itself.
+fn shown_to<'e>(
+    state: &AppState,
+    conn_id: uuid::Uuid,
+    filter: &Filter,
+    event: &'e nostr::Event,
+) -> Option<std::borrow::Cow<'e, nostr::Event>> {
+    match state.conn_manager.guest(conn_id) {
+        None => Some(std::borrow::Cow::Borrowed(event)),
+        Some(guest) => {
+            super::guests::GuestView::new(guest, std::slice::from_ref(filter), &state.relay_keypair)
+                .show(event)
+        }
+    }
 }
 
 /// Handle a NIP-50 search REQ: query Postgres FTS, fetch full events, deliver results, EOSE.
@@ -1338,12 +1359,16 @@ async fn handle_search_req(
                     if !event_visible_to_reader(&stored.event, reader_pubkey_bytes) {
                         continue;
                     }
+                    // LOCAL DIVERGENCE (sumit-m/buzz): guests see less.
+                    let Some(shown) = shown_to(state, conn.conn_id, filter, &stored.event) else {
+                        continue;
+                    };
                     // Dedup AFTER acceptance — an event that fails filter A's constraints
                     // must remain eligible for filter B (NIP-01 OR semantics).
                     if !seen_ids.insert(stored.event.id) {
                         continue;
                     }
-                    let frame = RelayMessage::event(sub_id, &stored.event);
+                    let frame = RelayMessage::event(sub_id, &shown);
                     if !super::close::send_if_owner(sub_id, owner, frame, conn).await {
                         return;
                     }

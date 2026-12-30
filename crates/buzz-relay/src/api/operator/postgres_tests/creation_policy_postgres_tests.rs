@@ -153,6 +153,7 @@ mod postgres_tests {
                 &owner.public_key().to_hex(),
                 buzz_db::relay_invite::InviteExpiry::After(3600),
                 Some(1),
+                "member",
             )
             .await
             .expect("invite fixture");

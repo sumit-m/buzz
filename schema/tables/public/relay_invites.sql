@@ -8,7 +8,7 @@ CREATE TABLE relay_invites (
     community_id  UUID        NOT NULL,
     id           UUID        NOT NULL DEFAULT gen_random_uuid(),
     token_hash   BYTEA       NOT NULL CHECK (length(token_hash) = 32),
-    role         TEXT        NOT NULL DEFAULT 'member' CHECK (role = 'member'),
+    role         TEXT        NOT NULL DEFAULT 'member' CHECK (role IN ('member', 'guest')),
     max_uses     INTEGER     CHECK (max_uses BETWEEN 1 AND 10000),
     use_count    INTEGER     NOT NULL DEFAULT 0 CHECK (use_count >= 0),
     expires_at   TIMESTAMPTZ,

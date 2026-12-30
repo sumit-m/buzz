@@ -46,6 +46,8 @@ pub struct InviteSummary {
     pub use_count: i32,
     /// When it was revoked, if it was.
     pub revoked_at: Option<DateTime<Utc>>,
+    /// LOCAL DIVERGENCE (sumit-m/buzz): the role it gives, `member` or `guest`.
+    pub role: String,
 }
 
 /// Whether a listed invite can still be claimed, and if not, why.
@@ -108,7 +110,7 @@ pub async fn list_relay_invites(
 ) -> Result<Vec<InviteSummary>> {
     let (before_at, before_id) = before.unzip();
     let rows = sqlx::query(
-        "SELECT id, created_by, created_at, expires_at, max_uses, use_count, revoked_at \
+        "SELECT id, created_by, created_at, expires_at, max_uses, use_count, revoked_at, role \
          FROM relay_invites \
          WHERE community_id = $1 \
            AND ($2::timestamptz IS NULL OR (created_at, id) < ($2, $3::uuid)) \
@@ -130,6 +132,7 @@ pub async fn list_relay_invites(
                 max_uses: row.try_get("max_uses")?,
                 use_count: row.try_get("use_count")?,
                 revoked_at: row.try_get("revoked_at")?,
+                role: row.try_get("role")?,
             })
         })
         .collect()

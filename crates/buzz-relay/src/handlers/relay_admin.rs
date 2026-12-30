@@ -269,6 +269,10 @@ pub(crate) async fn add_member(
         )
         .await?;
     let was_inserted = write.outcome;
+    // LOCAL DIVERGENCE (sumit-m/buzz): the person may be a guest now.
+    if was_inserted {
+        state.invalidate_restrictions(tenant);
+    }
 
     info!(
         sender = %actor_hex,
@@ -309,7 +313,7 @@ pub(crate) async fn remove_member(
     // role read and the delete cannot slip through; neither removes an owner.
     let write = match remove_as {
         RemoveAs::Admin => {
-            state
+            let as_member = state
                 .db
                 .remove_relay_member_if_role(
                     Scope::Home(tenant.community()),
@@ -317,7 +321,22 @@ pub(crate) async fn remove_member(
                     "member",
                     &state.relay_keypair,
                 )
-                .await
+                .await;
+            // LOCAL DIVERGENCE (sumit-m/buzz): guests too.
+            match as_member {
+                Ok(write) if matches!(write.outcome, RemoveResult::RoleMismatch) => {
+                    state
+                        .db
+                        .remove_relay_member_if_role(
+                            Scope::Home(tenant.community()),
+                            target_hex,
+                            buzz_db::guests::GUEST,
+                            &state.relay_keypair,
+                        )
+                        .await
+                }
+                decided => decided,
+            }
         }
         RemoveAs::Owner => {
             state
@@ -541,7 +560,8 @@ async fn execute_relay_admin_command(
                     .to_string()
                     .into());
             }
-            if role != "admin" && role != "member" {
+            // LOCAL DIVERGENCE (sumit-m/buzz): and `guest`.
+            if !matches!(role.as_str(), "admin" | "member" | "guest") {
                 return Err(format!("invalid role: {role}").into());
             }
 
@@ -622,9 +642,16 @@ async fn execute_relay_admin_command(
             if new_role == "owner" {
                 return Err("cannot set role to owner".to_string().into());
             }
-            if new_role != "admin" && new_role != "member" {
+            // LOCAL DIVERGENCE (sumit-m/buzz): and `guest`.
+            if !matches!(new_role.as_str(), "admin" | "member" | "guest") {
                 return Err(format!("invalid role: {new_role}").into());
             }
+            let was_guest = state
+                .db
+                .get_relay_member(Scope::Home(tenant.community()), &target_hex)
+                .await
+                .map_err(|e| format!("database error: {e}"))?
+                .is_some_and(|member| member.role == buzz_db::guests::GUEST);
 
             let write = state
                 .db
@@ -658,6 +685,17 @@ async fn execute_relay_admin_command(
                 "relay member role changed"
             );
 
+            // LOCAL DIVERGENCE (sumit-m/buzz): into or out of `guest`.
+            if was_guest != (new_role == buzz_db::guests::GUEST) {
+                state.invalidate_restrictions(tenant);
+                let target = hex::decode(&target_hex).map_err(|e| e.to_string())?;
+                if let Err(error) =
+                    super::guests::after_role_change(tenant, state, &target, &event.id.to_hex())
+                        .await
+                {
+                    warn!(target_pubkey = %target_hex, %error, "guest role change is incomplete");
+                }
+            }
             fan_out_nip43_membership_list(tenant, state, write.snapshot).await;
         }
 

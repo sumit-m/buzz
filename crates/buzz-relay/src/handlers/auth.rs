@@ -959,6 +959,16 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
                     .as_ref()
                     .map(crate::nip_fi_core::NipFiSession::from_assertion),
             );
+            // LOCAL DIVERGENCE (sumit-m/buzz): after the bind, so that a role
+            // change is either seen here or closes the socket. Unknown reads
+            // as a guest.
+            if state
+                .is_guest_cached(conn.tenant.community(), pubkey.as_bytes())
+                .await
+                .unwrap_or(true)
+            {
+                state.conn_manager.set_guest(conn_id);
+            }
             // An admitted owner (NIP-OA, a NIP-FI agent token, or a stored
             // `agent_owner_pubkey`) makes this socket an agent's.
             let owner =

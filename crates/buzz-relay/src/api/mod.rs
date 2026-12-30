@@ -274,6 +274,26 @@ pub mod relay_members {
         }
     }
 
+    /// LOCAL DIVERGENCE (sumit-m/buzz): whether `owner_hex` may bring their
+    /// agents: a member of the community who is not a guest.
+    async fn read_owner_membership(
+        state: &AppState,
+        community: CommunityId,
+        owner_hex: &str,
+        writer: bool,
+    ) -> buzz_db::Result<bool> {
+        if !read_membership(state, community, owner_hex, writer).await? {
+            return Ok(false);
+        }
+        let owner = hex::decode(owner_hex)
+            .map_err(|_| buzz_db::DbError::InvalidData("invalid owner key".into()))?;
+        let guest = state
+            .db
+            .is_community_guest_read_at(Scope::Home(community), &owner)
+            .await?;
+        Ok(!guest.value)
+    }
+
     async fn check_membership(
         state: &AppState,
         community: CommunityId,
@@ -295,7 +315,8 @@ pub mod relay_members {
         // NIP-FI binding check, so its owner's membership admits the agent
         // without NIP-OA.
         if let Some(owner) = token_owner {
-            let owner_is_member = read_membership(state, community, &owner.to_hex(), writer)
+            // LOCAL DIVERGENCE (sumit-m/buzz): a guest brings no agents.
+            let owner_is_member = read_owner_membership(state, community, &owner.to_hex(), writer)
                 .await
                 .map_err(|e| format!("relay membership check (token owner) failed: {e}"))?;
             return Ok(if owner_is_member {
@@ -321,9 +342,13 @@ pub mod relay_members {
                 ) {
                     Ok(owner_pubkey) => {
                         let owner_hex = owner_pubkey.to_hex();
-                        let owner_is_member = read_membership(state, community, &owner_hex, writer)
-                            .await
-                            .map_err(|e| format!("relay membership check (owner) failed: {e}"))?;
+                        // LOCAL DIVERGENCE (sumit-m/buzz): a guest brings no agents.
+                        let owner_is_member =
+                            read_owner_membership(state, community, &owner_hex, writer)
+                                .await
+                                .map_err(|e| {
+                                    format!("relay membership check (owner) failed: {e}")
+                                })?;
                         if owner_is_member {
                             debug!(
                                 agent = %pubkey_hex,

@@ -649,19 +649,12 @@ mod inbound_author_gate {
         respond_to: &RespondTo,
         allowlist: &HashSet<String>,
         author: &str,
-        is_dm: bool,
+        // LOCAL DIVERGENCE (sumit-m/buzz): who the owner lets instruct the
+        // agent may do so in a DM too. Upstream answers only the owner there.
+        _is_dm: bool,
         owner_cache: &OwnerCache,
         rest_client: &relay::RestClient,
     ) -> bool {
-        if is_dm {
-            return match respond_to {
-                RespondTo::Nobody => false,
-                RespondTo::OwnerOnly => {
-                    is_owner_or_owner_only_sibling(author, owner_cache, rest_client).await
-                }
-                _ => is_owner_or_sibling(author, owner_cache, rest_client).await,
-            };
-        }
         match respond_to {
             RespondTo::Anyone => true,
             RespondTo::Nobody => false,
@@ -8379,9 +8372,9 @@ mod author_gate_tests {
     }
 
     /// Both production boundaries must retain DM classification when composing
-    /// trusted workflow attribution with configured author policy. External
-    /// allowlist entries and `Anyone` stay denied in a DM; owner and sibling
-    /// principals remain allowed; `Nobody` remains absolute.
+    /// trusted workflow attribution with configured author policy. A DM goes by
+    /// the agent's setting (LOCAL DIVERGENCE); owner and sibling principals
+    /// remain allowed; `Nobody` remains absolute.
     #[tokio::test]
     async fn production_listener_boundaries_enforce_dm_author_policy() {
         for listener in [ListenerBoundary::Normal, ListenerBoundary::Setup] {
@@ -8389,7 +8382,7 @@ mod author_gate_tests {
             let relay_hex = relay_keys.public_key().to_hex();
             let external = nostr::Keys::generate().public_key().to_hex();
             let external_allowlist = HashSet::from([external.clone()]);
-            let denied_external = listener_boundary_scenario(ListenerBoundaryScenario {
+            let picked = listener_boundary_scenario(ListenerBoundaryScenario {
                 listener,
                 relay_keys: &relay_keys,
                 workflow_owner: &external,
@@ -8405,15 +8398,15 @@ mod author_gate_tests {
             })
             .await;
             assert!(
-                !denied_external.1,
-                "{} listener must deny an external allowlist entry in a DM",
+                picked.1,
+                "{} listener must admit an external allowlist entry in a DM",
                 listener.name()
             );
 
             let relay_keys = nostr::Keys::generate();
             let relay_hex = relay_keys.public_key().to_hex();
             let stranger = nostr::Keys::generate().public_key().to_hex();
-            let denied_stranger = listener_boundary_scenario(ListenerBoundaryScenario {
+            let anyone = listener_boundary_scenario(ListenerBoundaryScenario {
                 listener,
                 relay_keys: &relay_keys,
                 workflow_owner: &stranger,
@@ -8429,8 +8422,8 @@ mod author_gate_tests {
             })
             .await;
             assert!(
-                !denied_stranger.1,
-                "{} listener must deny a stranger in a DM under Anyone",
+                anyone.1,
+                "{} listener must admit a stranger in a DM under Anyone",
                 listener.name()
             );
 
@@ -9253,46 +9246,35 @@ mod author_gate_tests {
         }
     }
 
-    // ── DM hardening ──────────────────────────────────────────────────────
+    // ── DMs ───────────────────────────────────────────────────────────────
     //
-    // In a DM, clients auto-p-tag every participant, and an agent can be
-    // asked to open a DM with a third party. The gate must therefore ignore
-    // the allowlist and `anyone` mode inside DMs: only owner + verified
-    // siblings fire turns.
+    // LOCAL DIVERGENCE (sumit-m/buzz): a DM goes by the same setting as a
+    // channel, so the people an owner picks can write to the agent directly.
 
     #[tokio::test]
-    async fn test_dm_rejects_allowlisted_external_pubkey() {
+    async fn test_dm_goes_by_the_agents_setting() {
         let cache = cache_with_sibling();
-        let allowlist = HashSet::from([EXTERNAL.to_string()]);
-        assert!(
-            !inbound_author_gate::test_author_allowed(
-                &RespondTo::Allowlist,
-                &allowlist,
-                EXTERNAL,
-                true,
-                &cache,
-                &dummy_rest_client()
-            )
-            .await,
-            "an allowlisted external pubkey must NOT fire a turn inside a DM"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_dm_rejects_stranger_under_anyone() {
-        let cache = cache_with_sibling();
-        assert!(
-            !inbound_author_gate::test_author_allowed(
-                &RespondTo::Anyone,
-                &HashSet::new(),
-                STRANGER,
-                true,
-                &cache,
-                &dummy_rest_client()
-            )
-            .await,
-            "respond_to=anyone must still drop non-owner authors inside a DM"
-        );
+        let picked = HashSet::from([EXTERNAL.to_string()]);
+        for (mode, author, admitted) in [
+            (RespondTo::Allowlist, EXTERNAL, true),
+            (RespondTo::Allowlist, STRANGER, false),
+            (RespondTo::Anyone, STRANGER, true),
+            (RespondTo::OwnerOnly, EXTERNAL, false),
+        ] {
+            assert_eq!(
+                inbound_author_gate::test_author_allowed(
+                    &mode,
+                    &picked,
+                    author,
+                    true,
+                    &cache,
+                    &dummy_rest_client()
+                )
+                .await,
+                admitted,
+                "in a DM under {mode}, author {author}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -9838,14 +9820,13 @@ mod author_gate_tests {
         let discovered = relay::merge_discovered_channels(vec![id], &serde_json::json!([]));
         let channel_info = resolver(discovered);
         let owner_cache = cache_with_sibling();
-        let allowlist = HashSet::from([EXTERNAL.to_string()]);
 
         let is_dm = is_dm_channel(id, &channel_info).await;
         assert!(is_dm, "unknown startup metadata must fail closed as DM");
         assert!(
             !inbound_author_gate::test_author_allowed(
                 &RespondTo::Allowlist,
-                &allowlist,
+                &HashSet::new(),
                 EXTERNAL,
                 is_dm,
                 &owner_cache,

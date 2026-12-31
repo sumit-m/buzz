@@ -1260,6 +1260,8 @@ fn member_put_denial_message(denial: buzz_core::channel::MemberPutDenial) -> &'s
         }
         D::RoleChange => "only owners/admins may change an active member's role",
         D::AdminOnlyAdds => "only owners and admins can add people to this channel",
+        // LOCAL DIVERGENCE (sumit-m/buzz): people own channels.
+        D::AgentOwner => "an agent can't own a channel; make it an admin at most",
     }
 }
 

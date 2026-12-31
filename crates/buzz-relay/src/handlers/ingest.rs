@@ -35,7 +35,7 @@ use buzz_core::kind::{
     KIND_STREAM_MESSAGE_V2, KIND_STREAM_REMINDER, KIND_TEAM, KIND_TEAM_CATALOG, KIND_TEXT_NOTE,
     KIND_UNPIN_MESSAGE, KIND_USER_STATUS, KIND_WORKFLOW_DEF, KIND_WORKFLOW_TRIGGER,
     RELAY_ADMIN_ADD_MEMBER, RELAY_ADMIN_CHANGE_ROLE, RELAY_ADMIN_REMOVE_MEMBER,
-    RELAY_ADMIN_SET_GRANT, RELAY_ADMIN_SET_WORKSPACE_PROFILE,
+    RELAY_ADMIN_SET_COMMUNITY_SETTINGS, RELAY_ADMIN_SET_GRANT, RELAY_ADMIN_SET_WORKSPACE_PROFILE,
 };
 use buzz_core::tenant::TenantContext;
 use buzz_core::verification::verify_event;
@@ -706,7 +706,7 @@ fn required_scope_for_kind(kind: u32, event: &Event) -> Result<Scope, &'static s
             Ok(Scope::AdminChannels)
         }
         // NIP-43: relay membership admin commands (9030–9032) + Buzz
-        // community admin commands (9033, 9034).
+        // community admin commands (9033, 9034, 9039).
         k if is_relay_admin_kind(k) => Ok(Scope::AdminUsers),
         // NIP-IA: identity archive/unarchive requests (9035/9036).
         // Scope is intentionally UsersWrite, not AdminUsers: NIP-IA's self and
@@ -945,6 +945,7 @@ pub(crate) fn is_global_only_kind(kind: u32) -> bool {
             | RELAY_ADMIN_CHANGE_ROLE
             | RELAY_ADMIN_SET_WORKSPACE_PROFILE
             | RELAY_ADMIN_SET_GRANT
+            | RELAY_ADMIN_SET_COMMUNITY_SETTINGS
             | KIND_NIP43_LEAVE_REQUEST
             // NIP-IA: identity archive/unarchive requests drive relay-global
             // archive state (8002/8003/13535) and are audited as global request
@@ -3301,6 +3302,7 @@ async fn ingest_event_in_mode(
         || (kind_u32 == KIND_AGENT_ROLE_GRANT && super::agent_grant::is_retirement(&event));
     // LOCAL DIVERGENCE (sumit-m/buzz): what the guest roles leave to send.
     super::guests::enforce_guest_writes(state, tenant, &event, auth.pubkey()).await?;
+    super::creation::enforce(state, tenant, &event).await?;
     enforce_write_restriction_for_action(state, tenant, auth.pubkey(), allowed_during_timeout)
         .await?;
 

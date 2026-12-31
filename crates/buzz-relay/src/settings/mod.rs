@@ -543,6 +543,16 @@ pub static GROUPS_ENABLED: Startup<bool> = startup(
     strict_bool!("BUZZ_GROUPS_ENABLED", true),
     "Enable groups.",
 );
+pub static CHANNEL_CREATION: Startup<buzz_core::community::ChannelCreationPolicy> = startup(
+    "BUZZ_CHANNEL_CREATION",
+    ACCESS,
+    Parse::Custom(|raw| match raw {
+        Ok(value) => value.parse(),
+        Err(std::env::VarError::NotPresent) => Ok(Default::default()),
+        Err(_) => Err("BUZZ_CHANNEL_CREATION must be valid Unicode".into()),
+    }),
+    "Who may create channels, groups and repositories in communities that have not set it: `members` or `maintainers`.",
+);
 pub static MENTIONABLE_GROUPS: Startup<bool> = startup(
     "BUZZ_MENTIONABLE_GROUPS",
     ACCESS,
@@ -1829,6 +1839,7 @@ static STARTUP: &[&dyn StartupSetting] = &[
     &AGE_ATTESTATION_REQUIRED,
     &MEDIA_READ_MODE,
     &GROUPS_ENABLED,
+    &CHANNEL_CREATION,
     &MENTIONABLE_GROUPS,
     &AUDIT_ENABLED,
     &WORKFLOW_AGENT_MENTIONS,

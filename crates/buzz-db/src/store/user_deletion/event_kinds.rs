@@ -118,7 +118,7 @@ pub const NOT_DELETED: &[i32] = &[
     // Huddle lifecycle and guidelines.
     48100, 48101, 48102, 48103, 48106,
     // Community administration commands: membership, roles, workspace profile and grants.
-    9030, 9031, 9032, 9033, 9034,
+    9030, 9031, 9032, 9033, 9034, 9039,
     // Artifacts, and NIP-59 gift wraps (signed by a one-time key, not the user).
     45010, 1059,
 ];

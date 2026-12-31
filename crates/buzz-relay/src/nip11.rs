@@ -35,6 +35,10 @@ pub struct RelayInfo {
     /// admins/owners via the kind:9033 command. Omitted when no icon is set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    /// LOCAL DIVERGENCE (sumit-m/buzz): who may create channels, groups and
+    /// repositories, `members` or `maintainers`, set via kind:9039.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_creation: Option<String>,
     /// Host-bound atomic read-state snapshot capability; absent on unresolved hosts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_state_snapshot: Option<serde_json::Value>,
@@ -349,6 +353,7 @@ impl RelayInfo {
             name: "Buzz Relay".to_string(),
             description: "Buzz — private team communication relay".to_string(),
             icon: icon.filter(|s| !s.is_empty()).map(|s| s.to_string()),
+            channel_creation: None,
             read_state_snapshot: None,
             membership_snapshot: None,
             membership_public: None,
@@ -525,9 +530,13 @@ pub(crate) async fn nip11_document(
         None => state.config.require_relay_membership,
     };
     let (relay_self, advertise_nip43) = nip11_facts(state, members_only);
-    let icon = match tenant.as_ref() {
-        Some(tenant) => workspace_icon_for_tenant(state, tenant).await,
-        None => None,
+    // LOCAL DIVERGENCE (sumit-m/buzz): beside it, who creates channels.
+    let (icon, channel_creation) = match tenant.as_ref() {
+        Some(tenant) => tokio::join!(
+            workspace_icon_for_tenant(state, tenant),
+            channel_creation_for_tenant(state, tenant),
+        ),
+        None => (None, None),
     };
     let admin_api = admin_api_advertisement(state.config.admin.as_ref());
     let advertise_fi = state.config.nip_fi.mode.evaluates() || policy.required;
@@ -545,6 +554,7 @@ pub(crate) async fn nip11_document(
         admin_api.as_deref(),
         state.config.klipy.as_ref().map(|_| "klipy"),
     );
+    info.channel_creation = channel_creation;
     if let Some(limitation) = info.limitation.as_mut() {
         limitation.max_not_before_delta = Some(
             state
@@ -695,6 +705,17 @@ async fn workspace_icon_for_tenant(
         .await
         .ok()
         .flatten()
+}
+
+/// LOCAL DIVERGENCE (sumit-m/buzz): who creates channels, omitted when unread.
+async fn channel_creation_for_tenant(
+    state: &crate::state::AppState,
+    tenant: &buzz_core::TenantContext,
+) -> Option<String> {
+    let policy = crate::handlers::creation::policy(state, tenant)
+        .await
+        .ok()?;
+    Some(policy.as_str().to_string())
 }
 
 /// Derives the two NIP-11 facts that depend on runtime config:

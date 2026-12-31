@@ -625,6 +625,19 @@ A relay older than this feature that rebuilds the roster leaves the `grant`
 tags out until the next change. The relay records grant changes in its
 membership table and publishes them in the roster.
 
+**Who creates** (local divergence, sumit-m/buzz; block/buzz#10058 has the
+same setting for channels alone, under another kind). Owners and admins set it with **kind:9039**
+`["channel_creation", "members"|"maintainers"]`, and NIP-11 serves it as
+`channel_creation`; a community that has not set it follows the relay's
+`BUZZ_CHANNEL_CREATION`. Under `maintainers`, only owners, admins and
+maintainers create channels, groups (kind:9007) and repositories (the first
+kind:30617 of a name). A key with a recorded NIP-OA owner creates none of
+these under either value. Everyone may still start direct messages, private
+Solo chats (`["t", "buzz.solo"]`), huddle rooms and private system channels;
+a kind:9002 that opens one of these or takes its label away creates a
+channel. Refusals start with `restricted:`. The compact membership answer
+(kind:39008) carries `may_create` for its viewer.
+
 ### Group Discovery
 
 The relay emits NIP-29 group state events when channels are created, updated, or membership changes.
@@ -912,6 +925,7 @@ the sender to be authenticated (NIP-42) as the relay owner or an admin.
 | 9032 | Change role | `["p", "<hex-pubkey>"]`, `["role", "member\|admin"]` |
 | 9033 | Set workspace profile (icon) | `["icon", "<https-url or data:image/* URL>"]` (empty clears) |
 | 9034 | Set grant | `["p", "<hex-pubkey>"]`, `["grant", "maintainer", "true\|false"]` (see [Community maintainers](#community-maintainers)) |
+| 9039 | Set who creates channels, groups and repositories | `["channel_creation", "members\|maintainers"]` |
 
 Example using `nak`:
 

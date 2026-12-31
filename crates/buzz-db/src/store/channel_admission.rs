@@ -3,7 +3,8 @@
 //! In a channel only its owners and admins add people and change roles. Two
 //! ways in stay open to anyone: joining a public channel, and bringing one's
 //! own agent. [`Admission::decide`] narrows what
-//! [`buzz_core::channel::decide_member_put`] allows, never widens it. Solo
+//! [`buzz_core::channel::decide_member_put`] allows, never widens it. An agent
+//! has a role of its own, whatever its owner's, but never owns a channel. Solo
 //! chats, huddle rooms and groups keep Buzz's rules for adding people.
 
 use std::collections::{HashMap, HashSet};
@@ -17,6 +18,14 @@ use crate::Result;
 const SOLO_LABEL: &str = "buzz.solo";
 /// How the description of a huddle's room starts; its parent's id follows.
 const HUDDLE_ROOM: &str = "Buzz Huddle (buzz.huddles/v1)\nparent:";
+
+/// Whether this is what people call a channel: not a Solo chat, a huddle's
+/// room, a direct message, a group or an app's own storage.
+pub fn is_channel(channel_type: &str, labels: &[String], description: Option<&str>) -> bool {
+    matches!(channel_type, "stream" | "forum")
+        && !labels.iter().any(|label| label == SOLO_LABEL)
+        && !description.is_some_and(|text| text.starts_with(HUDDLE_ROOM))
+}
 
 /// What the decisions about one channel read besides its roles.
 pub(crate) struct Admission {
@@ -51,15 +60,12 @@ impl Admission {
         .bind(targets)
         .fetch_all(&mut *conn)
         .await?;
-        let solo = channel.labels.iter().any(|label| label == SOLO_LABEL);
-        let huddle = channel
-            .description
-            .as_deref()
-            .is_some_and(|text| text.starts_with(HUDDLE_ROOM));
         Ok(Self {
-            is_channel: matches!(channel.channel_type.as_str(), "stream" | "forum")
-                && !solo
-                && !huddle,
+            is_channel: is_channel(
+                &channel.channel_type,
+                &channel.labels,
+                channel.description.as_deref(),
+            ),
             joining_gives_member: channel.visibility == "open"
                 && ChannelJoinRole::parse_fail_closed(&channel.join_role)
                     == ChannelJoinRole::Member,
@@ -74,6 +80,10 @@ impl Admission {
         put: &Candidate<'_>,
         role: MemberRole,
     ) -> std::result::Result<MemberRole, MemberPutDenial> {
+        let becomes_owner = role == MemberRole::Owner && put.current != Some(role.as_str());
+        if self.is_channel && becomes_owner && self.owners.contains_key(put.key) {
+            return Err(MemberPutDenial::AgentOwner);
+        }
         let elevated = put.actor_role.is_some_and(|actor| actor.is_elevated());
         if let Some(current) = put.current {
             return if elevated || current == role.as_str() {

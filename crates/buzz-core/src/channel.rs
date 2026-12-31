@@ -391,6 +391,8 @@ pub enum MemberPutDenial {
     /// admin: they may not admit anyone, themselves included, or change a
     /// role.
     AdminOnlyAdds,
+    /// LOCAL DIVERGENCE (sumit-m/buzz): an agent is a channel's admin at most.
+    AgentOwner,
 }
 
 /// Decide a kind:9000 add or role change, and the role to store.

@@ -54,6 +54,9 @@ struct Content<'a> {
     complete: bool,
     snapshot_id: &'a str,
     channels: &'a [buzz_db::membership_snapshot::ViewerMembership],
+    /// LOCAL DIVERGENCE (sumit-m/buzz): whether the viewer may create
+    /// channels and the like, for the server of the Folders.
+    may_create: bool,
 }
 
 pub(super) async fn query(
@@ -167,6 +170,16 @@ pub(super) async fn query(
             )
         }
     })?;
+    let may_create = !public
+        && crate::handlers::creation::may_create(state, tenant, viewer)
+            .await
+            .map_err(|error| {
+                tracing::error!(%error, "who may create was not read");
+                api_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &format!("{mode} unavailable"),
+                )
+            })?;
     let started = std::time::Instant::now();
     let content = Content {
         version: 1,
@@ -178,6 +191,7 @@ pub(super) async fn query(
         complete: true,
         snapshot_id: &snapshot.snapshot_id,
         channels: &snapshot.channels,
+        may_create,
     };
     let serialized = if public {
         serde_json::to_string(&json!({

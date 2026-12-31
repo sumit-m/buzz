@@ -2002,7 +2002,7 @@ fn append_project_home(s: &mut String, channel_info: Option<&PromptChannelInfo>,
         _ => s.push_str("\nDefault repository: none yet"),
     }
     s.push_str(&format!(
-        "\nThis channel is that project's home. Tasks, repositories, and files created here belong to this project. Do not run `buzz projects create`. Create a repository with `buzz repos create --id <id> --name \"…\" --channel {channel_id}`. Create tasks with `buzz issues create --channel {channel_id} --subject \"…\" --content \"…\"`."
+        "\nThis channel is that project's home. Tasks, repositories, and files created here belong to this project. Do not run `buzz projects create`: only people create projects and repositories. Create tasks with `buzz issues create --channel {channel_id} --subject \"…\" --content \"…\"`."
     ));
 }
 

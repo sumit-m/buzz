@@ -231,7 +231,8 @@ async fn a_group_holds_only_people_added_by_its_admins() {
 
     refused_with(
         try_create_group(&state, &tenant, &agent, &[]).await.1,
-        GROUP_PEOPLE_ONLY,
+        // LOCAL DIVERGENCE (sumit-m/buzz): agents create nothing at all.
+        super::creation::NOT_AGENTS,
     );
     refused_with(
         try_create_group(&state, &tenant, &owner, &[&["p", &agent_hex]])

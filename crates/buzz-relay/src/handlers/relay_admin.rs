@@ -13,6 +13,7 @@
 //! | 9032 | Change role     | owner only           |
 //! | 9033 | Set workspace profile (icon) | admin or owner; on an open relay whose community has no admin/owner row at all, any authenticated sender (see [`may_set_workspace_profile`]) |
 //! | 9034 | Set grant (such as maintainer) | owner for an admin or member target; admin for a member target |
+//! | 9039 | Set who may create channels, groups and repositories | admin or owner |
 
 use buzz_db::Scope;
 use std::sync::Arc;
@@ -20,10 +21,10 @@ use std::sync::Arc;
 use nostr::Event;
 use tracing::{info, warn};
 
-use buzz_core::community::CommunityGrant;
+use buzz_core::community::{ChannelCreationPolicy, CommunityGrant};
 use buzz_core::kind::{
     RELAY_ADMIN_ADD_MEMBER, RELAY_ADMIN_CHANGE_ROLE, RELAY_ADMIN_REMOVE_MEMBER,
-    RELAY_ADMIN_SET_GRANT, RELAY_ADMIN_SET_WORKSPACE_PROFILE,
+    RELAY_ADMIN_SET_COMMUNITY_SETTINGS, RELAY_ADMIN_SET_GRANT, RELAY_ADMIN_SET_WORKSPACE_PROFILE,
 };
 use buzz_core::tenant::TenantContext;
 use buzz_db::relay_members::{GrantResult, RemoveResult};
@@ -529,6 +530,25 @@ async fn execute_relay_admin_command(
             .map_err(|e| format!("failed to store workspace icon: {e}"))?;
 
         info!(sender = %sender_hex, icon_len = icon.len(), "workspace profile updated");
+        return Ok(());
+    }
+
+    // LOCAL DIVERGENCE (sumit-m/buzz): kind:9039, about the community itself.
+    if kind == RELAY_ADMIN_SET_COMMUNITY_SETTINGS {
+        if sender_role != "admin" && sender_role != "owner" {
+            return Err("actor not authorized: must be admin or owner"
+                .to_string()
+                .into());
+        }
+        let policy = extract_tag_value(event, "channel_creation")
+            .ok_or_else(|| "missing channel_creation tag".to_string())?
+            .parse::<ChannelCreationPolicy>()?;
+        state
+            .db
+            .set_channel_creation_policy(Scope::Home(tenant.community()), policy)
+            .await
+            .map_err(|e| format!("failed to store who may create channels: {e}"))?;
+        info!(sender = %sender_hex, policy = policy.as_str(), "channel creation policy changed");
         return Ok(());
     }
 

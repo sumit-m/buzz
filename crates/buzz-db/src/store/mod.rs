@@ -94,6 +94,8 @@ pub mod git_land;
 pub mod git_repo;
 /// Channels missing their relay-signed discovery events (kinds 39000–39002).
 pub mod group_discovery;
+/// LOCAL DIVERGENCE (sumit-m/buzz): who may create channels and repositories.
+pub mod creation;
 /// LOCAL DIVERGENCE (sumit-m/buzz): guests of a community.
 pub mod guests;
 /// Compact viewer membership projections.

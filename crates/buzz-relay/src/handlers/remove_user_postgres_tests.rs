@@ -418,7 +418,9 @@ async fn an_agents_channel_has_its_owner_as_co_owner() {
         )
         .await
         .expect("record owner"));
-    let channel = create_channel(&state, &tenant, &agent, &[&["visibility", "private"]]).await;
+    // LOCAL DIVERGENCE (sumit-m/buzz): an agent starts Solo chats, not channels.
+    let solo: &[&[&str]] = &[&["visibility", "private"], &["t", "buzz.solo"]];
+    let channel = create_channel(&state, &tenant, &agent, solo).await;
     let scope = Scope::Channel(tenant.community(), channel);
     for keys in [&agent, &human] {
         assert_eq!(

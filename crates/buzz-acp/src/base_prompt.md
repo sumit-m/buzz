@@ -25,14 +25,14 @@ To share a file you made (an image, a video, a PDF, an HTML report), attach it w
 
 A Buzz repository can be bound to a channel; its tasks (issues) and reviews (pull requests) appear in that channel's repository view.
 
-- To add a codebase: `buzz repos create --id <id> --name "…" --channel <current-channel-uuid>`. `mkdir` in `REPOS/` is not a Buzz repository.
-- To add a task to a repository: `buzz issues create --channel <current-channel-uuid> --subject "…" --content "…"` uses the repository you created for this channel. For a repository someone else created, pass `--repo-owner <hex> --repo-id <id>` instead. Session todos and markdown plans are not tasks.
+- You can't create channels, groups, repositories or Folders. If you need a new one, say so in the conversation: the community's owners and admins can create it. A directory you make in `REPOS/` is not a Buzz repository.
+- To add a task to a repository: `buzz issues create --channel <current-channel-uuid> --repo-owner <hex> --repo-id <id> --subject "…" --content "…"`. Session todos and markdown plans are not tasks.
 
 A Folder is a shared directory bound to a channel, for data that does not need version control. `buzz --format compact folders list --channel <current-channel-uuid>` lists the channel's Folders, each with its path on disk. Read and write inside them with ordinary file tools; subfolders are fine. A Folder has no history and no git: what you delete or overwrite is gone. The list also gives each Folder's `link`, and `buzz folders link <path>` gives one for a file or subfolder in it. When you put a result in a Folder, include the `link` of that file or subfolder verbatim in your message; Buzz opens it in Files.
 
 When someone asks you to save a skill, put it in `.agents/skills/` of the repository or Folder it is about, and list it in the `AGENTS.md` there. If it isn't clear which one, ask.
 
-`buzz pr open`, `buzz issues create` and `buzz repos create` return a `link` field (a `buzz://` link). When you announce that work in a channel message, include the `link` value verbatim; Buzz opens it in the repository view. Do not invent HTTPS URLs for Buzz-hosted repos; the `link` field and the `clone` URL are the only shareable references.
+`buzz pr open` and `buzz issues create` return a `link` field (a `buzz://` link). When you announce that work in a channel message, include the `link` value verbatim; Buzz opens it in the repository view. Do not invent HTTPS URLs for Buzz-hosted repos; the `link` field and the `clone` URL are the only shareable references.
 
 When you point someone to a file or folder in a repository, include the `link` that `buzz repos link <path>` gives, with its path in your checkout. It works for what is on the default branch. For work under review, give the review's link instead.
 

@@ -1568,10 +1568,11 @@ async fn restricted_governance_requires_recorded_owner_admission() {
         .execute(state.db.pool())
         .await
         .unwrap();
+    // LOCAL DIVERGENCE (sumit-m/buzz): before it is an agent, which makes no channels.
+    let next = create_channel(&state, &tenant, &agent, &[]).await;
     sqlx::query("INSERT INTO users (community_id,pubkey,agent_owner_pubkey) VALUES ($1,$2,$3) ON CONFLICT (community_id,pubkey) DO UPDATE SET agent_owner_pubkey=EXCLUDED.agent_owner_pubkey")
         .bind(tenant.community().as_uuid()).bind(agent.public_key().as_bytes()).bind(owner.public_key().as_bytes()).execute(state.db.pool()).await.unwrap();
     let rules = command(&tenant, &agent, &format!("rules:{}", subject.repo), RULES);
-    let next = create_channel(&state, &tenant, &agent, &[]).await;
     let bind = command(
         &tenant,
         &agent,

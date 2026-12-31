@@ -74,6 +74,9 @@ pub enum ChannelAuthzError {
     /// admin.
     #[error("only owners and admins can add people to this channel")]
     AdminOnlyAdds,
+    /// LOCAL DIVERGENCE (sumit-m/buzz): people own channels.
+    #[error("an agent can't own a channel; make it an admin at most")]
+    AgentOwner,
 }
 
 impl From<MemberPutDenial> for ChannelAuthzError {
@@ -87,6 +90,7 @@ impl From<MemberPutDenial> for ChannelAuthzError {
             MemberPutDenial::SelfJoinAboveJoinRole => Self::SelfJoinAboveJoinRole,
             MemberPutDenial::RoleChange => Self::RoleChangeDenied,
             MemberPutDenial::AdminOnlyAdds => Self::AdminOnlyAdds,
+            MemberPutDenial::AgentOwner => Self::AgentOwner,
         }
     }
 }

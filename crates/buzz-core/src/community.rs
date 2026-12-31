@@ -45,6 +45,40 @@ impl FromStr for CommunityGrant {
     }
 }
 
+/// LOCAL DIVERGENCE (sumit-m/buzz): who may create channels, groups and
+/// repositories in a community. Names and values are those of
+/// block/buzz#10058, which covers channels only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChannelCreationPolicy {
+    /// Every member.
+    #[default]
+    Members,
+    /// Only owners, admins and maintainers.
+    Maintainers,
+}
+
+impl ChannelCreationPolicy {
+    /// The value in the database, the kind:9039 tag and NIP-11.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Members => "members",
+            Self::Maintainers => "maintainers",
+        }
+    }
+}
+
+impl FromStr for ChannelCreationPolicy {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "members" => Ok(Self::Members),
+            "maintainers" => Ok(Self::Maintainers),
+            other => Err(format!("unknown channel creation policy: {other}")),
+        }
+    }
+}
+
 /// A community member's authority: their role and grants.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CommunityAuthority {
@@ -76,6 +110,15 @@ impl CommunityAuthority {
     /// maintainer.
     pub fn may_maintain_channels(&self) -> bool {
         self.is_steward() || self.has_grant(CommunityGrant::Maintainer)
+    }
+
+    /// LOCAL DIVERGENCE (sumit-m/buzz): whether the member may create under
+    /// `policy`.
+    pub fn may_create(&self, policy: ChannelCreationPolicy) -> bool {
+        match policy {
+            ChannelCreationPolicy::Members => true,
+            ChannelCreationPolicy::Maintainers => self.may_maintain_channels(),
+        }
     }
 }
 

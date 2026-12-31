@@ -410,6 +410,10 @@ pub struct Config {
     /// enforcing every group rule on groups that already exist.
     pub groups_enabled: bool,
 
+    /// LOCAL DIVERGENCE (sumit-m/buzz): who may create channels, groups and
+    /// repositories in communities that have not set it (kind:9039).
+    pub channel_creation: buzz_core::community::ChannelCreationPolicy,
+
     /// Whether messages may mention groups (NOSTR.md, Mentionable groups).
     /// Defaults to false. While it is off the relay refuses to turn a
     /// group's `mentionable` on.
@@ -1076,6 +1080,7 @@ impl Config {
         let age_attestation_required = env.get(&settings::AGE_ATTESTATION_REQUIRED).map_err(get)?;
         let audit_enabled = env.get(&settings::AUDIT_ENABLED).map_err(get)?;
         let groups_enabled = env.get(&settings::GROUPS_ENABLED).map_err(get)?;
+        let channel_creation = env.get(&settings::CHANNEL_CREATION).map_err(get)?;
         let mentionable_groups = env.get(&settings::MENTIONABLE_GROUPS).map_err(get)?;
         let workflow_agent_mentions = env.get(&settings::WORKFLOW_AGENT_MENTIONS).map_err(get)?;
         let join_policy = if terms_markdown.is_none()
@@ -1216,6 +1221,7 @@ impl Config {
             media_uploads_per_minute,
             audit_enabled,
             groups_enabled,
+            channel_creation,
             mentionable_groups,
             workflow_agent_mentions,
             workflow_allow_http_webhooks: env

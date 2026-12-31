@@ -4,9 +4,11 @@
 use std::sync::Arc;
 
 use buzz_core::kind::{
-    KIND_DM_OPEN, KIND_NIP29_CREATE_GROUP, KIND_NIP29_PUT_USER, KIND_NIP43_LEAVE_REQUEST,
-    KIND_PRESENCE_UPDATE, KIND_PROFILE, KIND_REACTION, KIND_READ_STATE, KIND_STREAM_MESSAGE,
-    RELAY_ADMIN_ADD_MEMBER, RELAY_ADMIN_CHANGE_ROLE, RELAY_ADMIN_REMOVE_MEMBER,
+    KIND_DELETION, KIND_DM_OPEN, KIND_GIT_PULL_REQUEST, KIND_NIP29_CREATE_GROUP,
+    KIND_NIP29_JOIN_REQUEST, KIND_NIP29_LEAVE_REQUEST, KIND_NIP29_PUT_USER,
+    KIND_NIP43_LEAVE_REQUEST, KIND_PRESENCE_UPDATE, KIND_PROFILE, KIND_REACTION, KIND_READ_STATE,
+    KIND_STREAM_MESSAGE, KIND_WORKFLOW_DEF, RELAY_ADMIN_ADD_MEMBER, RELAY_ADMIN_CHANGE_ROLE,
+    RELAY_ADMIN_REMOVE_MEMBER,
 };
 use buzz_core::TenantContext;
 use buzz_db::Scope;
@@ -15,7 +17,7 @@ use uuid::Uuid;
 
 use super::community_grants_postgres_tests::{seed, sign, strs};
 use super::group_state_postgres_tests::{
-    community, create_channel, edit_channel, group_state_tags, http_auth, state,
+    community, create_channel, edit_channel, http_auth, state,
 };
 use super::ingest::{ingest_event, IngestError};
 use super::relay_admin::handle_relay_admin_event;
@@ -61,6 +63,20 @@ impl Fixture {
         create_channel(&self.state, &self.tenant, &self.owner, extra).await
     }
 
+    async fn starter_channel(&self) -> Uuid {
+        let channel = self.channel(&[]).await;
+        let starter: &[&[&str]] = &[&["auto_join", "true"]];
+        edit_channel(&self.state, &self.tenant, &self.owner, channel, starter)
+            .await
+            .expect("a starter channel");
+        channel
+    }
+
+    async fn join(&self, channel: Uuid, who: &Keys) -> Result<(), IngestError> {
+        let h = vec![strs(&["h", &channel.to_string()])];
+        self.send(who, KIND_NIP29_JOIN_REQUEST, h).await
+    }
+
     async fn role(&self, channel: Uuid, who: &Keys) -> Option<String> {
         self.state
             .db
@@ -73,12 +89,22 @@ impl Fixture {
     }
 
     async fn put(&self, channel: Uuid, who: &Keys, role: Option<&str>) -> Result<(), String> {
+        self.put_as(&self.owner, channel, who, role).await
+    }
+
+    async fn put_as(
+        &self,
+        actor: &Keys,
+        channel: Uuid,
+        who: &Keys,
+        role: Option<&str>,
+    ) -> Result<(), String> {
         let mut tags = vec![
             strs(&["h", &channel.to_string()]),
             strs(&["p", &who.public_key().to_hex()]),
         ];
         tags.extend(role.map(|role| strs(&["role", role])));
-        self.send(&self.owner, KIND_NIP29_PUT_USER, tags)
+        self.send(actor, KIND_NIP29_PUT_USER, tags)
             .await
             .map_err(|error| format!("{error:?}"))
     }
@@ -103,57 +129,62 @@ impl Fixture {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn a_guest_is_a_guest_in_every_public_channel_old_and_new() {
+async fn a_guest_starts_in_the_starter_channels_and_joins_and_leaves_others() {
     let f = Fixture::new("guest-channels").await;
-    let before = f.channel(&[]).await;
+    let starter = f.starter_channel().await;
+    let public = f.channel(&[]).await;
     let private = f.channel(&[&["visibility", "private"]]).await;
+    let group = f.channel(&[&["channel_type", "group"]]).await;
     let guest = f.guest().await;
-    let after = f.channel(&[]).await;
 
-    assert_eq!(f.role(before, &guest).await.as_deref(), Some("guest"));
-    assert_eq!(f.role(after, &guest).await.as_deref(), Some("guest"));
-    assert_eq!(f.role(private, &guest).await, None);
+    assert_eq!(f.role(starter, &guest).await.as_deref(), Some("guest"));
+    for channel in [public, private, group] {
+        assert_eq!(f.role(channel, &guest).await, None);
+    }
 
-    let listed = group_state_tags(&f.state, &f.tenant, before, 39002).await;
-    let key = guest.public_key().to_hex();
-    assert!(listed.contains(&strs(&["p", &key, "", "guest"])));
+    f.join(public, &guest).await.expect("join a public channel");
+    assert_eq!(f.role(public, &guest).await.as_deref(), Some("guest"));
+    for closed in [private, group] {
+        f.join(closed, &guest).await.expect_err("not for guests");
+        assert_eq!(f.role(closed, &guest).await, None);
+    }
 
-    edit_channel(
-        &f.state,
-        &f.tenant,
-        &f.owner,
-        private,
-        &[&["visibility", "open"]],
-    )
-    .await
-    .expect("make it public");
-    assert_eq!(f.role(private, &guest).await.as_deref(), Some("guest"));
+    f.put(private, &guest, None).await.expect("add to private");
+    for channel in [starter, public, private] {
+        let h = vec![strs(&["h", &channel.to_string()])];
+        f.send(&guest, KIND_NIP29_LEAVE_REQUEST, h)
+            .await
+            .expect("leave");
+        assert_eq!(f.role(channel, &guest).await, None);
+    }
 }
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn no_channel_gives_a_guest_more_than_the_guest_role() {
+async fn a_guest_starts_as_one_and_is_raised_by_the_channels_owner() {
     let f = Fixture::new("guest-roles").await;
     let public = f.channel(&[]).await;
     let private = f.channel(&[&["visibility", "private"]]).await;
     let guest = f.guest().await;
+    let member = Keys::generate();
+    seed(&f.state, &f.tenant, &member, "member").await;
+    f.put(public, &member, Some("member")).await.expect("add");
+    f.join(public, &guest).await.expect("join");
 
-    f.put(private, &guest, Some("member"))
+    f.put(private, &guest, None)
         .await
         .expect("an owner adds a guest to a private channel");
     assert_eq!(f.role(private, &guest).await.as_deref(), Some("guest"));
 
-    // `member` in the private channel would repeat the event above.
-    for (channel, roles) in [
-        (public, &["member", "admin", "owner"][..]),
-        (private, &["admin", "owner"]),
-    ] {
-        for role in roles {
-            let refused = f.put(channel, &guest, Some(*role)).await.unwrap_err();
-            assert!(refused.contains("guests can only read"), "{refused}");
-            assert_eq!(f.role(channel, &guest).await.as_deref(), Some("guest"));
-        }
+    f.put_as(&member, public, &guest, Some("member"))
+        .await
+        .expect_err("only owners and admins raise a guest of the community");
+    assert_eq!(f.role(public, &guest).await.as_deref(), Some("guest"));
+    for role in ["member", "admin", "guest"] {
+        f.put(public, &guest, Some(role)).await.expect("raise");
+        assert_eq!(f.role(public, &guest).await.as_deref(), Some(role));
     }
+    assert_eq!(f.role(private, &guest).await.as_deref(), Some("guest"));
 
     f.send(
         &f.owner,
@@ -171,6 +202,216 @@ async fn no_channel_gives_a_guest_more_than_the_guest_role() {
     assert_eq!(channels.len(), 3);
     for channel in channels {
         assert_eq!(f.role(channel, &guest).await.as_deref(), Some("guest"));
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn owners_and_admins_add_people_who_start_by_the_channels_access() {
+    let f = Fixture::new("channel-adds").await;
+    let public = f.channel(&[]).await;
+    let view_only = f.channel(&[]).await;
+    let join_as_guest: &[&[&str]] = &[&["join_role", "guest"]];
+    edit_channel(&f.state, &f.tenant, &f.owner, view_only, join_as_guest)
+        .await
+        .expect("view only");
+    let private = f.channel(&[&["visibility", "private"]]).await;
+    let (member, admin) = (Keys::generate(), Keys::generate());
+    for person in [&member, &admin] {
+        seed(&f.state, &f.tenant, person, "member").await;
+    }
+    let agent_of = |owner: &Keys| {
+        let (agent, owner) = (Keys::generate(), owner.public_key());
+        let home = Scope::Home(f.tenant.community());
+        let db = &f.state.db;
+        async move {
+            let key = agent.public_key().to_bytes();
+            db.ensure_user(home.clone(), &key).await.expect("user");
+            db.set_agent_owner(home, &key, owner.as_bytes())
+                .await
+                .expect("owner of the agent");
+            agent
+        }
+    };
+    let (own, others) = (agent_of(&member).await, agent_of(&f.owner).await);
+
+    for (channel, starts_as) in [(public, "member"), (view_only, "guest"), (private, "guest")] {
+        f.put(channel, &member, Some("member")).await.expect("add");
+        f.put(channel, &admin, Some("admin")).await.expect("add");
+        let (person, guest) = (Keys::generate(), f.guest().await);
+
+        for refused in [&person, &others] {
+            for role in [None, Some("member"), Some("bot"), Some("guest")] {
+                f.put_as(&member, channel, refused, role)
+                    .await
+                    .expect_err("a member adds only their own agents");
+            }
+        }
+        f.put_as(&member, channel, &own, None).await.expect("own");
+        assert_eq!(f.role(channel, &own).await.as_deref(), Some("bot"));
+
+        for (added, role) in [(&person, starts_as), (&guest, "guest"), (&others, "bot")] {
+            f.put_as(&admin, channel, added, None).await.expect("add");
+            assert_eq!(f.role(channel, added).await.as_deref(), Some(role));
+        }
+        let chosen = f.guest().await;
+        f.put_as(&admin, channel, &chosen, Some("member"))
+            .await
+            .expect("an admin picks another role");
+        assert_eq!(f.role(channel, &chosen).await.as_deref(), Some("member"));
+        f.put_as(&member, channel, &person, Some("admin"))
+            .await
+            .expect_err("a member changes no role");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn solo_chats_and_huddle_rooms_keep_their_own_rules() {
+    let f = Fixture::new("special-adds").await;
+    let (member, person) = (Keys::generate(), Keys::generate());
+    seed(&f.state, &f.tenant, &member, "member").await;
+    let room = format!("Buzz Huddle (buzz.huddles/v1)\nparent:{}", Uuid::new_v4());
+    for special in [["t", "buzz.solo"], ["about", room.as_str()]] {
+        let channel = f.channel(&[&["visibility", "private"], &special]).await;
+        f.put(channel, &member, None).await.expect("the owner adds");
+        f.put_as(&member, channel, &person, None)
+            .await
+            .expect("someone in it adds");
+        for who in [&member, &person] {
+            assert_eq!(f.role(channel, who).await.as_deref(), Some("member"));
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_raised_guest_sends_in_that_channel_only() {
+    let f = Fixture::new("guest-raised").await;
+    let raised = f.channel(&[]).await;
+    let other = f.channel(&[]).await;
+    let guest = f.guest().await;
+    let guest_key = guest.public_key();
+    let may_upload = || super::guests::may_upload(&f.state, &f.tenant, &guest_key);
+    assert!(!may_upload().await.expect("uploads"));
+    f.join(raised, &guest).await.expect("join");
+    f.put(raised, &guest, Some("member")).await.expect("raise");
+    assert!(may_upload().await.expect("uploads"));
+
+    let message = |channel: Uuid| {
+        sign(
+            &guest,
+            KIND_STREAM_MESSAGE,
+            vec![strs(&["h", &channel.to_string()])],
+        )
+    };
+    let first = message(raised);
+    let ingest = |event| ingest_event(&f.state, &f.tenant, event, http_auth(&guest));
+    assert!(ingest(first.clone()).await.expect("posts").accepted);
+    for kind in [KIND_REACTION, KIND_DELETION] {
+        let about = vec![strs(&["e", &first.id.to_hex()])];
+        f.send(&guest, kind, about)
+            .await
+            .unwrap_or_else(|error| panic!("kind {kind}: {error:?}"));
+    }
+
+    let h = |channel: Uuid| strs(&["h", &channel.to_string()]);
+    let elsewhere = f
+        .state
+        .db
+        .insert_event(
+            Scope::Channel(f.tenant.community(), other),
+            &sign(&f.owner, KIND_STREAM_MESSAGE, vec![h(other)]),
+        )
+        .await
+        .expect("a message elsewhere")
+        .0;
+    for (kind, tags) in [
+        (KIND_STREAM_MESSAGE, vec![h(other)]),
+        (
+            KIND_REACTION,
+            vec![h(raised), strs(&["e", &elsewhere.event.id.to_hex()])],
+        ),
+        (KIND_WORKFLOW_DEF, vec![h(raised), strs(&["d", "flow"])]),
+    ] {
+        match f.send(&guest, kind, tags).await {
+            Err(IngestError::AuthFailed(message)) => {
+                assert_eq!(message, super::guests::READ_ONLY, "kind {kind}")
+            }
+            other => panic!("kind {kind}: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn reviews_follow_the_role_in_the_repositorys_channel() {
+    let f = Fixture::new("guest-reviews").await;
+    let channel = f.channel(&[]).await;
+    let guest = f.guest().await;
+    let member = Keys::generate();
+    seed(&f.state, &f.tenant, &member, "member").await;
+    f.put(channel, &member, Some("guest")).await.expect("add");
+    let owner = f.owner.public_key().to_hex();
+    sqlx::query(
+        "INSERT INTO git_repo_names (community_id, repo_id, owner_pubkey, channel_id) \
+         VALUES ($1, 'site', $2, $3)",
+    )
+    .bind(f.tenant.community().as_uuid())
+    .bind(&owner)
+    .bind(channel)
+    .execute(f.state.db.pool())
+    .await
+    .expect("a repository of the channel");
+    let review = |who: &Keys| {
+        let repo = strs(&["a", &format!("30617:{owner}:site")]);
+        sign(who, KIND_GIT_PULL_REQUEST, vec![repo])
+    };
+    for (who, role, may) in [
+        (&guest, "guest", false),
+        (&guest, "member", true),
+        (&member, "guest", false),
+        (&member, "member", true),
+    ] {
+        f.put(channel, who, Some(role)).await.expect("set the role");
+        let verdict = super::guests::enforce_guest_writes(
+            &f.state,
+            &f.tenant,
+            &review(who),
+            &who.public_key(),
+        )
+        .await;
+        assert_eq!(verdict.is_ok(), may, "{role}: {verdict:?}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn who_sees_the_people_of_a_channel() {
+    let f = Fixture::new("guest-people").await;
+    let channel = f.channel(&[]).await;
+    let guest = f.guest().await;
+    let (inside, outside) = (Keys::generate(), Keys::generate());
+    for person in [&inside, &outside] {
+        seed(&f.state, &f.tenant, person, "member").await;
+    }
+    let community = f.tenant.community();
+    let sees = |who: &Keys| {
+        let key = who.public_key().to_bytes().to_vec();
+        let db = &f.state.db;
+        async move {
+            let scope = Scope::Channels(community, vec![channel]);
+            let seen = db.readers_seeing_people(scope, std::slice::from_ref(&key));
+            !seen.await.expect("roles").is_empty()
+        }
+    };
+    assert!(sees(&f.owner).await);
+    assert!(!sees(&outside).await);
+    for person in [&guest, &inside] {
+        for (role, shown) in [("guest", false), ("member", true)] {
+            f.put(channel, person, Some(role)).await.expect("role");
+            assert_eq!(sees(person).await, shown, "{role}");
+        }
     }
 }
 
@@ -194,8 +435,6 @@ async fn a_guest_sends_nothing_into_the_community() {
                 strs(&["name", "guest-made"]),
             ],
         ),
-        (9021, vec![h()]),
-        (9022, vec![h()]),
         (30620, vec![h(), strs(&["d", "flow"])]),
         (1984, vec![strs(&["p", &owner, "spam"])]),
     ];
@@ -213,9 +452,14 @@ async fn a_guest_sends_nothing_into_the_community() {
         KIND_PRESENCE_UPDATE,
         KIND_NIP43_LEAVE_REQUEST,
     ] {
-        super::guests::enforce_guest_writes(&f.state, &f.tenant, kind, &guest.public_key())
-            .await
-            .unwrap_or_else(|error| panic!("kind {kind}: {error:?}"));
+        super::guests::enforce_guest_writes(
+            &f.state,
+            &f.tenant,
+            &sign(&guest, kind, vec![]),
+            &guest.public_key(),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("kind {kind}: {error:?}"));
     }
 }
 
@@ -237,6 +481,9 @@ async fn channel_roles_follow_a_change_of_community_role() {
     let private = f.channel(&[&["visibility", "private"]]).await;
     let person = f.guest().await;
     f.put(private, &person, None).await.expect("add to private");
+    for channel in [public, announce] {
+        f.join(channel, &person).await.expect("join");
+    }
 
     f.command(RELAY_ADMIN_CHANGE_ROLE, &person, Some("member"))
         .await
@@ -248,7 +495,7 @@ async fn channel_roles_follow_a_change_of_community_role() {
     super::guests::enforce_guest_writes(
         &f.state,
         &f.tenant,
-        KIND_STREAM_MESSAGE,
+        &sign(&person, KIND_STREAM_MESSAGE, h.clone()),
         &person.public_key(),
     )
     .await
@@ -291,8 +538,8 @@ async fn a_member_who_returns_as_a_guest_keeps_channels_and_only_reads() {
 #[ignore = "requires Postgres"]
 async fn an_invite_carries_its_role() {
     let f = Fixture::new("guest-invites").await;
-    let public = f.channel(&[]).await;
-    for (role, in_channel) in [("guest", Some("guest")), ("member", None)] {
+    let starter = f.starter_channel().await;
+    for role in ["guest", "member"] {
         let invite = f
             .state
             .db
@@ -330,7 +577,7 @@ async fn an_invite_carries_its_role() {
             .expect("read role")
             .expect("joined");
         assert_eq!(member.role, role);
-        assert_eq!(f.role(public, &person).await.as_deref(), in_channel);
+        assert_eq!(f.role(starter, &person).await.as_deref(), Some(role));
     }
 }
 
@@ -374,22 +621,12 @@ async fn a_guest_brings_no_agents() {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn a_guest_who_was_removed_from_a_public_channel_still_only_reads() {
-    let f = Fixture::new("guest-removed").await;
+async fn a_guest_outside_a_public_channel_only_reads() {
+    let f = Fixture::new("guest-outside").await;
     let public = f.channel(&[]).await;
     let guest = f.guest().await;
     let member = Keys::generate();
     seed(&f.state, &f.tenant, &member, "member").await;
-    f.send(
-        &f.owner,
-        buzz_core::kind::KIND_NIP29_REMOVE_USER,
-        vec![
-            strs(&["h", &public.to_string()]),
-            strs(&["p", &guest.public_key().to_hex()]),
-        ],
-    )
-    .await
-    .expect("remove the guest");
     let channel = f
         .state
         .db

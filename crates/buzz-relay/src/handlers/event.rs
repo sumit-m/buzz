@@ -331,6 +331,25 @@ async fn deliver_fanout_matches(
     let mut delivered = 0usize;
     let mut drop_count = 0u32;
 
+    // LOCAL DIVERGENCE (sumit-m/buzz): who of the readers sees the people that
+    // this event names.
+    let seeing = super::guests::readers_seeing(state, community_id, &stored.event, || {
+        let keys: std::collections::HashSet<Vec<u8>> = matches
+            .iter()
+            .filter_map(|found| state.conn_manager.pubkey_for_conn(found.conn_id()))
+            .collect();
+        keys.into_iter().collect()
+    })
+    .await;
+    let sees_people = |found: &FanoutMatch| {
+        seeing.as_ref().is_none_or(|seeing| {
+            state
+                .conn_manager
+                .pubkey_for_conn(found.conn_id())
+                .is_some_and(|reader| seeing.contains(&reader))
+        })
+    };
+
     route_fanout_stages(state, community_id, stored, matches, threaded, |to_send| {
         if serialize_err.is_some() {
             return;
@@ -347,11 +366,12 @@ async fn deliver_fanout_matches(
         };
         delivered += to_send.len();
         // LOCAL DIVERGENCE (sumit-m/buzz): guests see less.
-        let (guests, to_send): (Vec<_>, Vec<_>) = to_send
-            .into_iter()
-            .partition(|found| state.conn_manager.guest(found.conn_id()).is_some());
-        for found in guests {
-            drop_count += send_to_guest(state, stored, found);
+        let (limited, to_send): (Vec<_>, Vec<_>) = to_send.into_iter().partition(|found| {
+            !sees_people(found) || state.conn_manager.reads_as_guest(found.conn_id())
+        });
+        for found in limited {
+            let sees_people = sees_people(&found);
+            drop_count += send_as_seen(state, stored, found, sees_people);
         }
         let frames = fanout_frame_cache(to_send.iter().map(FanoutMatch::sub_id), json);
         drop_count += send_fanout_frames(state, &to_send, &frames);
@@ -364,10 +384,19 @@ async fn deliver_fanout_matches(
     Ok((delivered, drop_count))
 }
 
-/// LOCAL DIVERGENCE (sumit-m/buzz): send a guest the event as they see it, if
-/// they see it at all.
-fn send_to_guest(state: &AppState, stored: &StoredEvent, found: FanoutMatch) -> u32 {
-    let Some(guest) = state.conn_manager.guest(found.conn_id()) else {
+/// LOCAL DIVERGENCE (sumit-m/buzz): send a reader the event as they see it,
+/// if they see it at all.
+fn send_as_seen(
+    state: &AppState,
+    stored: &StoredEvent,
+    found: FanoutMatch,
+    sees_people: bool,
+) -> u32 {
+    let Some(reader) = state
+        .conn_manager
+        .pubkey_for_conn(found.conn_id())
+        .and_then(|key| PublicKey::from_slice(&key).ok())
+    else {
         return 0;
     };
     let Some(filters) = state
@@ -376,7 +405,14 @@ fn send_to_guest(state: &AppState, stored: &StoredEvent, found: FanoutMatch) -> 
     else {
         return 0;
     };
-    let view = super::guests::GuestView::new(guest, &filters, &state.relay_keypair);
+    let view = super::guests::ReaderView::live(
+        reader,
+        state.conn_manager.reads_as_guest(found.conn_id()),
+        sees_people,
+        &stored.event,
+        &filters,
+        &state.relay_keypair,
+    );
     let Some(shown) = view.show(&stored.event) else {
         return 0;
     };
@@ -1175,10 +1211,22 @@ pub async fn handle_event(event: Event, conn: Arc<ConnectionState>, state: Arc<A
     if kind_u32 == KIND_AGENT_OBSERVER_FRAME
         || (is_ephemeral(kind_u32) && kind_u32 != buzz_core::kind::KIND_NIP43_LEAVE_REQUEST)
     {
-        if let Err(e) =
-            super::ingest::enforce_write_restriction(&state, &conn.tenant, kind_u32, &auth_pubkey)
+        // LOCAL DIVERGENCE (sumit-m/buzz): what the guest roles leave to send.
+        let guest_check =
+            super::guests::enforce_guest_writes(&state, &conn.tenant, &event, &auth_pubkey).await;
+        let verdict = match guest_check {
+            Ok(()) => {
+                super::ingest::enforce_write_restriction(
+                    &state,
+                    &conn.tenant,
+                    kind_u32,
+                    &auth_pubkey,
+                )
                 .await
-        {
+            }
+            refused => refused,
+        };
+        if let Err(e) = verdict {
             let (message, reason) = match e.into_legacy() {
                 // `into_legacy` never returns `Ban` or `NipFiDenied`; fail closed here.
                 IngestError::Internal(_)
@@ -1785,6 +1833,8 @@ pub(crate) async fn publish_http_typing(
     }
     // Same restriction gate and serving-fence cache as the WebSocket
     // ephemeral path: this runs per typing pulse.
+    // LOCAL DIVERGENCE (sumit-m/buzz): what the guest roles leave to send.
+    super::guests::enforce_guest_writes(state, tenant, &event, &auth_pubkey).await?;
     super::ingest::enforce_write_restriction(state, tenant, KIND_TYPING_INDICATOR, &auth_pubkey)
         .await?;
     super::ingest::map_serving_fence_state(
@@ -1886,6 +1936,8 @@ pub(crate) async fn publish_http_agent_observer(
             "invalid: event pubkey does not match authenticated identity".into(),
         ));
     }
+    // LOCAL DIVERGENCE (sumit-m/buzz): what the guest roles leave to send.
+    super::guests::enforce_guest_writes(state, tenant, &event, &auth_pubkey).await?;
     super::ingest::enforce_write_restriction(
         state,
         tenant,

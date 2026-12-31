@@ -210,14 +210,21 @@ async fn only_owners_and_admins_admit_while_admin_adds_is_on() {
             "member"
         );
 
-        // Off again: a member adds people as before.
+        // LOCAL DIVERGENCE (sumit-m/buzz): off again, people join an open
+        // channel by themselves; members still add nobody.
         f.set_admin_adds(channel, false).await;
         let later = f.person().await;
+        assert_refused(
+            f.put(channel, &later, None, Some(&member)).await,
+            "member adds",
+        );
+        let (by, starts_as) = match visibility {
+            ChannelVisibility::Open => (None, "member"),
+            ChannelVisibility::Private => (Some(f.owner.as_slice()), "guest"),
+        };
         assert_eq!(
-            f.put(channel, &later, None, Some(&member))
-                .await
-                .expect("member adds once admin_adds is off"),
-            "member"
+            f.put(channel, &later, None, by).await.expect("comes in"),
+            starts_as
         );
     }
 }

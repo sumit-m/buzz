@@ -100,11 +100,12 @@ pub async fn handle_count(
         }
     };
     // LOCAL DIVERGENCE (sumit-m/buzz): a count tells a guest who is there.
-    if state.conn_manager.guest(conn.conn_id).is_some() {
+    let reader = nostr::PublicKey::from_slice(&pubkey_bytes).ok();
+    let Some(reader) = reader.filter(|_| !state.conn_manager.reads_as_guest(conn.conn_id)) else {
         conn.send(RelayMessage::closed(&sub_id, super::guests::READ_ONLY));
         access.deny("guest");
         return;
-    }
+    };
     // Narrow to the token's channel scope, mirroring the WS REQ handler. Without
     // this, a scoped token would COUNT events in channels outside its scope via
     // the no-channel-filter SQL pushdown below (which counts every accessible
@@ -166,7 +167,9 @@ pub async fn handle_count(
         // — if so, the fast path must be bypassed because it has no per-event
         // shared-tag check. A fast count over those kinds would include foreign
         // unshared events, leaking the existence of private agent activity.
-        let needs_shared_gate_filtering = filter_can_match_shared_gated_kinds(filter);
+        // LOCAL DIVERGENCE (sumit-m/buzz): or kinds that say who is in a channel.
+        let needs_shared_gate_filtering = filter_can_match_shared_gated_kinds(filter)
+            || super::guests::count_can_name_people(filter);
         // Determine if this filter can match result-gated kinds (`RESULT_GATED_KINDS`)
         // that require a per-event owner check. When the fast SQL path would
         // count matching rows without calling reader_authorized_for_event, a
@@ -303,12 +306,23 @@ pub async fn handle_count(
                             access.deny("count_too_broad");
                             return;
                         }
+                        let view = super::guests::ReaderView::load(
+                            &state,
+                            conn.tenant.community(),
+                            reader,
+                            false,
+                            std::slice::from_ref(filter),
+                            stored_events.iter().map(|stored| &stored.event),
+                        )
+                        .await;
                         for se in stored_events {
                             if !buzz_core::filter::filters_match(std::slice::from_ref(filter), &se)
                             {
                                 continue;
                             }
-                            if !event_visible_to_reader(&se.event, &pubkey_bytes) {
+                            if !event_visible_to_reader(&se.event, &pubkey_bytes)
+                                || view.show(&se.event).is_none()
+                            {
                                 continue;
                             }
                             total += 1;
@@ -389,12 +403,23 @@ pub async fn handle_count(
                             access.deny("count_too_broad");
                             return;
                         }
+                        let view = super::guests::ReaderView::load(
+                            &state,
+                            conn.tenant.community(),
+                            reader,
+                            false,
+                            std::slice::from_ref(filter),
+                            stored_events.iter().map(|stored| &stored.event),
+                        )
+                        .await;
                         for se in stored_events {
                             if !buzz_core::filter::filters_match(std::slice::from_ref(filter), &se)
                             {
                                 continue;
                             }
-                            if !event_visible_to_reader(&se.event, &pubkey_bytes) {
+                            if !event_visible_to_reader(&se.event, &pubkey_bytes)
+                                || view.show(&se.event).is_none()
+                            {
                                 continue;
                             }
                             total += 1;

@@ -1,109 +1,393 @@
-//! LOCAL DIVERGENCE (sumit-m/buzz): guests of a community, the lowest
-//! community role. A guest is in every public channel and only reads; see
-//! [`buzz_db::guests`] for how that is stored.
+//! LOCAL DIVERGENCE (sumit-m/buzz): the two guest roles.
+//!
+//! A guest of the *community*, its lowest role, reads public channels and
+//! joins them as a guest; see [`buzz_db::guests`]. Outside channels a guest
+//! sends and sees next to nothing. Inside a channel only the *channel's* role counts, whatever the
+//! community role: its guests read and don't see who else is there, and
+//! neither do people who read a public channel without being in it.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use axum::http::StatusCode;
 use axum::Json;
 use buzz_core::channel::channel_type_from_group_state_tags;
 use buzz_core::filter::filters_match;
+use buzz_core::governance::RepoCoordinate;
 use buzz_core::kind::{
     event_kind_u32, KIND_AGENT_PRESENCE, KIND_AGENT_PROFILE, KIND_CHANNEL_PINS, KIND_DELETION,
     KIND_EMOJI_ENTRY, KIND_EMOJI_LIST, KIND_EMOJI_SET, KIND_HUDDLE_PARTICIPANT_JOINED,
     KIND_HUDDLE_PARTICIPANT_LEFT, KIND_MEMBER_ADDED_NOTIFICATION, KIND_MEMBER_REMOVED_NOTIFICATION,
     KIND_NIP29_GROUP_ADMINS, KIND_NIP29_GROUP_MEMBERS, KIND_NIP29_GROUP_METADATA,
-    KIND_NIP29_GROUP_ROLES, KIND_NIP43_LEAVE_REQUEST, KIND_NIP43_MEMBERSHIP_LIST,
-    KIND_PRESENCE_UPDATE, KIND_PROFILE, KIND_REACTION, KIND_READ_STATE, KIND_SYSTEM_MESSAGE,
-    KIND_THREAD_SUMMARY, KIND_THREAD_WINDOW_BOUNDS, KIND_USER_STATUS, KIND_VERIFIED_PROFILE,
-    KIND_WINDOW_BOUNDS,
+    KIND_NIP29_GROUP_ROLES, KIND_NIP29_JOIN_REQUEST, KIND_NIP29_LEAVE_REQUEST, KIND_NIP29_PUT_USER,
+    KIND_NIP29_REMOVE_USER, KIND_NIP43_LEAVE_REQUEST, KIND_NIP43_MEMBERSHIP_LIST,
+    KIND_PRESENCE_UPDATE, KIND_PROFILE, KIND_REACTION, KIND_READ_STATE, KIND_SCHEDULE_INSTRUCTION,
+    KIND_SYSTEM_MESSAGE, KIND_THREAD_SUMMARY, KIND_THREAD_WINDOW_BOUNDS, KIND_USER_STATUS,
+    KIND_VERIFIED_PROFILE, KIND_WINDOW_BOUNDS, KIND_WORKFLOW_DEF,
 };
-use buzz_core::{StoredEvent, TenantContext};
+use buzz_core::{CommunityId, StoredEvent, TenantContext};
 use buzz_db::Scope;
 use nostr::{Alphabet, Event, EventBuilder, Filter, Keys, PublicKey, SingleLetterTag};
+use serde::Deserialize as _;
 use serde_json::Value;
 use tracing::warn;
 use uuid::Uuid;
 
 use super::groups::is_group;
-use super::ingest::IngestError;
-use super::side_effects::{emit_group_discovery_events, emit_membership_notification};
+use super::ingest::{ChannelWrite, IngestError};
+use super::side_effects::emit_group_discovery_events;
 use crate::state::AppState;
 
 /// What a guest is told when they send something.
 pub(crate) const READ_ONLY: &str = "restricted: guests can only read";
 
 /// The kinds a guest may send: their profile, read marks and settings, online
-/// state, and leaving. A kind added later is refused until it is named here.
+/// state, and leaving a channel or the community. A kind added later is refused until it is named here.
 fn guest_may_send(kind: u32) -> bool {
     matches!(
         kind,
-        KIND_PROFILE | KIND_READ_STATE | KIND_PRESENCE_UPDATE | KIND_NIP43_LEAVE_REQUEST
+        KIND_PROFILE
+            | KIND_READ_STATE
+            | KIND_PRESENCE_UPDATE
+            | KIND_NIP29_LEAVE_REQUEST
+            | KIND_NIP43_LEAVE_REQUEST
     )
 }
 
-/// Refuse what a guest may not send. Fails closed on a database error.
+/// Where an event belongs, which decides whose role lets it in.
+enum Place {
+    Channel(Uuid),
+    Repository(RepoCoordinate),
+}
+
+fn place_of(kind: u32, event: &Event) -> Option<Place> {
+    if let Some(repo) = named_repository(event) {
+        return Some(Place::Repository(repo));
+    }
+    if super::ingest::is_global_only_kind(kind) {
+        return None;
+    }
+    super::ingest::extract_channel_id(event).map(Place::Channel)
+}
+
+/// The repository that a review, a task or a comment on one names.
+fn named_repository(event: &Event) -> Option<RepoCoordinate> {
+    if !buzz_db::git_comments::needs_check(event) {
+        return None;
+    }
+    event.tags.iter().find_map(|tag| match tag.as_slice() {
+        [name, coordinate, ..] if name == "a" => coordinate.parse().ok(),
+        _ => None,
+    })
+}
+
+/// [`place_of`] what a reaction or a deletion is about.
+async fn place_of_target(
+    state: &AppState,
+    tenant: &TenantContext,
+    event: &Event,
+) -> buzz_db::Result<Option<Place>> {
+    let targets = super::side_effects::extract_target_event_ids(event);
+    let Some(target) = targets.last() else {
+        return Ok(None);
+    };
+    let target = state
+        .db
+        .get_event_by_id_including_deleted_for_event_write(
+            Scope::Community(tenant.community()),
+            target,
+        )
+        .await?;
+    Ok(target.and_then(|stored| match stored.channel_id {
+        Some(channel) => Some(Place::Channel(channel)),
+        None => place_of(event_kind_u32(&stored.event), &stored.event),
+    }))
+}
+
+/// Refuse what the sender may not send as a guest: of the community, whatever
+/// belongs to no channel they are more than a guest in; of a channel, reviews
+/// and tasks in its repositories. Other sends to a channel meet its roles in
+/// [`super::ingest::may_post`]. Fails closed on a database error.
 pub(crate) async fn enforce_guest_writes(
     state: &AppState,
     tenant: &TenantContext,
-    kind: u32,
-    pubkey: &nostr::PublicKey,
+    event: &Event,
+    pubkey: &PublicKey,
 ) -> Result<(), IngestError> {
+    let kind = event_kind_u32(event);
     if guest_may_send(kind) {
         return Ok(());
     }
-    match state
+    let community_guest = state
         .is_guest_cached(tenant.community(), pubkey.as_bytes())
         .await
+        .map_err(role_unknown)?;
+    if !community_guest && named_repository(event).is_none() {
+        return Ok(());
+    }
+    if may_send(state, tenant, kind, event, pubkey, community_guest)
+        .await
+        .map_err(role_unknown)?
     {
-        Ok(false) => Ok(()),
-        Ok(true) => Err(IngestError::AuthFailed(READ_ONLY.into())),
-        Err(e) => Err(IngestError::Internal(format!(
-            "error: internal error checking community role: {e}"
-        ))),
+        Ok(())
+    } else {
+        Err(IngestError::AuthFailed(READ_ONLY.into()))
     }
 }
 
-/// What one guest gets to see of the events a read found. Channel access is
-/// checked before this; it hides people, and what lies outside channels.
-pub(crate) struct GuestView<'a> {
-    guest: PublicKey,
+fn role_unknown(error: buzz_db::DbError) -> IngestError {
+    IngestError::Internal(format!("error: internal error checking role: {error}"))
+}
+
+async fn may_send(
+    state: &AppState,
+    tenant: &TenantContext,
+    kind: u32,
+    event: &Event,
+    pubkey: &PublicKey,
+    community_guest: bool,
+) -> buzz_db::Result<bool> {
+    let place = match kind {
+        KIND_WORKFLOW_DEF => None,
+        // Its message is checked by itself, when scheduled and when sent.
+        KIND_SCHEDULE_INSTRUCTION => return posts_somewhere(state, tenant, pubkey).await,
+        KIND_REACTION | KIND_DELETION => place_of_target(state, tenant, event).await?,
+        _ => place_of(kind, event),
+    };
+    let role = match &place {
+        None => return Ok(false),
+        // The join itself meets the channel's rules. Groups are not for guests.
+        Some(Place::Channel(channel)) if kind == KIND_NIP29_JOIN_REQUEST => {
+            let scope = Scope::Channel(tenant.community(), *channel);
+            return match state.db.get_channel_for_event_write(scope).await {
+                Ok(channel) => Ok(!is_group(&channel.channel_type)),
+                Err(buzz_db::DbError::ChannelNotFound(_)) => Ok(false),
+                Err(error) => Err(error),
+            };
+        }
+        Some(Place::Channel(channel)) => {
+            state
+                .db
+                .get_member_role(
+                    Scope::Channel(tenant.community(), *channel),
+                    pubkey.as_bytes(),
+                )
+                .await?
+        }
+        Some(Place::Repository(repo)) => {
+            state
+                .db
+                .role_at_repo(Scope::User(tenant.community(), *pubkey), repo)
+                .await?
+        }
+    };
+    Ok(match role {
+        Some(role) => super::ingest::role_may_post(Some(&role), ChannelWrite::Chat),
+        None => !community_guest,
+    })
+}
+
+/// Whether a guest of the community was raised in any channel.
+async fn posts_somewhere(
+    state: &AppState,
+    tenant: &TenantContext,
+    pubkey: &PublicKey,
+) -> buzz_db::Result<bool> {
+    state
+        .db
+        .posts_in_some_channel(Scope::User(tenant.community(), *pubkey))
+        .await
+}
+
+pub(crate) async fn may_upload(
+    state: &AppState,
+    tenant: &TenantContext,
+    pubkey: &PublicKey,
+) -> buzz_db::Result<bool> {
+    Ok(!state
+        .is_guest_cached(tenant.community(), pubkey.as_bytes())
+        .await?
+        || posts_somewhere(state, tenant, pubkey).await?)
+}
+
+/// Kinds that say who is in a channel, or came and went. A system message
+/// does so only by its content ([`names_people`]).
+const KINDS_NAMING_PEOPLE: [u32; 9] = [
+    KIND_NIP29_GROUP_MEMBERS,
+    KIND_NIP29_GROUP_ADMINS,
+    KIND_NIP29_PUT_USER,
+    KIND_NIP29_REMOVE_USER,
+    KIND_NIP29_JOIN_REQUEST,
+    KIND_NIP29_LEAVE_REQUEST,
+    KIND_HUDDLE_PARTICIPANT_JOINED,
+    KIND_HUDDLE_PARTICIPANT_LEFT,
+    KIND_SYSTEM_MESSAGE,
+];
+
+/// Whether `event` says who is in a channel. The lists of Buzz groups are for
+/// the whole community, except its guests.
+fn names_people(kind: u32, event: &Event) -> bool {
+    KINDS_NAMING_PEOPLE.contains(&kind)
+        && (kind != KIND_SYSTEM_MESSAGE || is_member_notice(event))
+        && !is_people_group(kind, event)
+}
+
+fn channel_naming_people(event: &Event) -> Option<Uuid> {
+    let kind = event_kind_u32(event);
+    if !names_people(kind, event) {
+        return None;
+    }
+    match kind {
+        KIND_NIP29_GROUP_MEMBERS | KIND_NIP29_GROUP_ADMINS => channel_of(event),
+        _ => super::ingest::extract_channel_id(event),
+    }
+}
+
+/// Whether a count of this filter could tell who is in a channel, so that
+/// each event has to pass [`ReaderView::show`]. How many joined is no secret.
+pub(crate) fn count_can_name_people(filter: &Filter) -> bool {
+    filter.kinds.as_ref().is_none_or(|kinds| {
+        kinds
+            .iter()
+            .map(|kind| u32::from(kind.as_u16()))
+            .any(|kind| kind != KIND_SYSTEM_MESSAGE && KINDS_NAMING_PEOPLE.contains(&kind))
+    })
+}
+
+/// Those among `readers` who see the people that `event` names, or `None`
+/// when it names nobody. Without an answer from the database, nobody does.
+pub(crate) async fn readers_seeing(
+    state: &AppState,
+    community: CommunityId,
+    event: &Event,
+    readers: impl FnOnce() -> Vec<Vec<u8>>,
+) -> Option<HashSet<Vec<u8>>> {
+    let channel = channel_naming_people(event)?;
+    let seen = seeing_people(state, community, vec![channel], &readers()).await;
+    Some(seen.into_iter().map(|(_, reader)| reader).collect())
+}
+
+async fn seeing_people(
+    state: &AppState,
+    community: CommunityId,
+    channels: Vec<Uuid>,
+    readers: &[Vec<u8>],
+) -> HashSet<(Uuid, Vec<u8>)> {
+    state
+        .db
+        .readers_seeing_people(Scope::Channels(community, channels), readers)
+        .await
+        .inspect_err(|error| warn!(%error, "channel roles were not read; people are hidden"))
+        .unwrap_or_default()
+}
+
+/// What one reader gets to see of the events a read found. Channel access is
+/// checked before this. It hides who is in a channel from those who are no
+/// more than its guests, and from a guest of the community also the
+/// community's people and what lies outside channels.
+pub(crate) struct ReaderView<'a> {
+    reader: PublicKey,
+    community_guest: bool,
+    people_shown_in: HashSet<Uuid>,
     filters: &'a [Filter],
     relay: &'a Keys,
 }
 
-impl<'a> GuestView<'a> {
-    pub(crate) fn new(guest: PublicKey, filters: &'a [Filter], relay: &'a Keys) -> Self {
+impl<'a> ReaderView<'a> {
+    pub(crate) fn new(
+        reader: PublicKey,
+        community_guest: bool,
+        people_shown_in: HashSet<Uuid>,
+        filters: &'a [Filter],
+        relay: &'a Keys,
+    ) -> Self {
         Self {
-            guest,
+            reader,
+            community_guest,
+            people_shown_in,
             filters,
             relay,
         }
     }
 
-    /// The event as the guest sees it, or `None` when it is hidden.
+    /// The view for one live event, once [`readers_seeing`] has answered.
+    pub(crate) fn live(
+        reader: PublicKey,
+        community_guest: bool,
+        sees_people: bool,
+        event: &Event,
+        filters: &'a [Filter],
+        relay: &'a Keys,
+    ) -> Self {
+        let shown = channel_naming_people(event).filter(|_| sees_people);
+        Self::new(
+            reader,
+            community_guest,
+            shown.into_iter().collect(),
+            filters,
+            relay,
+        )
+    }
+
+    /// The view for `events`, with the reader's roles read where they matter.
+    pub(crate) async fn load<'e>(
+        state: &'a AppState,
+        community: CommunityId,
+        reader: PublicKey,
+        community_guest: bool,
+        filters: &'a [Filter],
+        events: impl Iterator<Item = &'e Event>,
+    ) -> Self {
+        let channels: HashSet<Uuid> = events.filter_map(channel_naming_people).collect();
+        let shown = if channels.is_empty() {
+            HashSet::new()
+        } else {
+            let readers = [reader.to_bytes().to_vec()];
+            seeing_people(state, community, channels.into_iter().collect(), &readers)
+                .await
+                .into_iter()
+                .map(|(channel, _)| channel)
+                .collect()
+        };
+        Self::new(
+            reader,
+            community_guest,
+            shown,
+            filters,
+            &state.relay_keypair,
+        )
+    }
+
+    /// The event as the reader sees it, or `None` when it is hidden.
     pub(crate) fn show<'e>(&self, event: &'e Event) -> Option<Cow<'e, Event>> {
         let kind = event_kind_u32(event);
-        if is_people_group(kind, event) {
+        if self.community_guest && is_people_group(kind, event) {
             return None;
         }
+        let people_hidden = names_people(kind, event)
+            && !channel_naming_people(event)
+                .is_some_and(|channel| self.people_shown_in.contains(&channel));
         match kind {
-            KIND_NIP29_GROUP_MEMBERS | KIND_NIP29_GROUP_ADMINS | KIND_NIP43_MEMBERSHIP_LIST => {
+            KIND_NIP29_GROUP_MEMBERS | KIND_NIP29_GROUP_ADMINS if people_hidden => {
                 self.own_line(event).map(Cow::Owned)
             }
-            _ if event.pubkey == self.guest => Some(Cow::Borrowed(event)),
-            _ if self.is_hidden(kind, event) => None,
+            KIND_NIP43_MEMBERSHIP_LIST if self.community_guest => {
+                self.own_line(event).map(Cow::Owned)
+            }
+            _ if event.pubkey == self.reader => Some(Cow::Borrowed(event)),
+            _ if people_hidden => None,
+            _ if self.community_guest && self.is_hidden(kind, event) => None,
             _ => Some(Cow::Borrowed(event)),
         }
     }
 
-    /// A member list with nobody but the guest, signed again. It has to match
+    /// A member list with nobody but the reader, signed again. It has to match
     /// the filters again, or `#p` would tell who else is on the list.
     fn own_line(&self, list: &Event) -> Option<Event> {
-        let guest = self.guest.to_hex();
+        let reader = self.reader.to_hex();
         let tags = list.tags.iter().filter(|tag| match tag.as_slice() {
-            [name, key, ..] if matches!(name.as_str(), "p" | "member" | "grant") => *key == guest,
+            [name, key, ..] if matches!(name.as_str(), "p" | "member" | "grant") => *key == reader,
             _ => true,
         });
         let own = EventBuilder::new(list.kind, "")
@@ -111,20 +395,20 @@ impl<'a> GuestView<'a> {
             .allow_self_tagging()
             .custom_created_at(list.created_at)
             .sign_with_keys(self.relay)
-            .inspect_err(|error| warn!(%error, "a guest's member list was not signed"))
+            .inspect_err(|error| warn!(%error, "a cut member list was not signed"))
             .ok()?;
         let channel = channel_of(&own);
         let own = StoredEvent::new(own, channel);
         filters_match(self.filters, &own).then_some(own.event)
     }
 
+    /// Whether a guest of the community doesn't get to see this.
     fn is_hidden(&self, kind: u32, event: &Event) -> bool {
         match kind {
             KIND_PROFILE | KIND_AGENT_PROFILE | KIND_USER_STATUS | KIND_PRESENCE_UPDATE
             | KIND_AGENT_PRESENCE => !self.names_author(event),
             KIND_VERIFIED_PROFILE => !self.names_subject(event),
-            KIND_SYSTEM_MESSAGE => is_member_notice(event),
-            KIND_HUDDLE_PARTICIPANT_JOINED | KIND_HUDDLE_PARTICIPANT_LEFT => true,
+            KIND_NIP29_GROUP_MEMBERS | KIND_NIP29_GROUP_ADMINS => false,
             _ if buzz_db::git_comments::needs_check(event) => false,
             _ if in_channel(kind, event) => false,
             _ => !shown_outside_channels(kind),
@@ -266,87 +550,66 @@ pub(crate) fn guest_may_query(raw_filters: &[Value]) -> bool {
     })
 }
 
-/// A `POST /query` answer as a guest gets it.
-pub(crate) fn limit_answer(
+/// A `POST /query` answer as the reader gets it.
+pub(crate) async fn limit_answer(
     state: &AppState,
-    guest: PublicKey,
+    tenant: &TenantContext,
+    reader: PublicKey,
+    community_guest: bool,
     body: &[u8],
     answer: Value,
 ) -> Result<Value, HttpRefusal> {
-    let events = match answer {
-        Value::Array(events) => events,
-        Value::Object(fields) if WRAPPED_ANSWERS.iter().any(|key| fields.contains_key(*key)) => {
+    let values = match answer {
+        Value::Array(values) => values,
+        Value::Object(fields)
+            if !community_guest || WRAPPED_ANSWERS.iter().any(|key| fields.contains_key(*key)) =>
+        {
             return Ok(Value::Object(fields))
         }
+        answer if !community_guest => return Ok(answer),
         _ => return Err(read_only()),
     };
-    let filters: Vec<Filter> = serde_json::from_slice(body).unwrap_or_default();
-    let view = GuestView::new(guest, &filters, &state.relay_keypair);
-    Ok(events
+    let concerned = |value: &Value| {
+        community_guest
+            || value
+                .get("kind")
+                .and_then(Value::as_u64)
+                .is_some_and(|kind| {
+                    KINDS_NAMING_PEOPLE
+                        .iter()
+                        .any(|named| u64::from(*named) == kind)
+                })
+    };
+    let events: Vec<(Value, Option<Event>)> = values
         .into_iter()
         .filter_map(|value| {
-            let event: Event = serde_json::from_value(value).ok()?;
-            serde_json::to_value(view.show(&event)?.as_ref()).ok()
+            if !concerned(&value) {
+                return Some((value, None));
+            }
+            let event = Event::deserialize(&value).ok()?;
+            Some((value, Some(event)))
+        })
+        .collect();
+    let filters: Vec<Filter> = serde_json::from_slice(body).unwrap_or_default();
+    let view = ReaderView::load(
+        state,
+        tenant.community(),
+        reader,
+        community_guest,
+        &filters,
+        events.iter().filter_map(|(_, event)| event.as_ref()),
+    )
+    .await;
+    Ok(events
+        .into_iter()
+        .filter_map(|(value, event)| match event {
+            None => Some(value),
+            Some(event) => match view.show(&event)? {
+                Cow::Borrowed(_) => Some(value),
+                Cow::Owned(cut) => serde_json::to_value(cut).ok(),
+            },
         })
         .collect())
-}
-
-/// Put a guest into every public channel.
-pub(crate) async fn join_public_channels(
-    tenant: &TenantContext,
-    state: &Arc<AppState>,
-    pubkey: &[u8],
-) -> anyhow::Result<()> {
-    let channels = state
-        .db
-        .list_guest_channels(Scope::Home(tenant.community()))
-        .await?;
-    for channel in channels {
-        add_to_channel(tenant, state, channel, Some(pubkey)).await?;
-    }
-    Ok(())
-}
-
-/// Put the community's guests into `channel` when it is public. Called when a
-/// channel is created and when its settings change; a failure is logged, as
-/// the channel itself is already saved.
-pub(crate) async fn fill_channel(tenant: &TenantContext, state: &Arc<AppState>, channel: Uuid) {
-    if let Err(error) = add_to_channel(tenant, state, channel, None).await {
-        warn!(%channel, %error, "guests were not added to the channel");
-    }
-}
-
-/// No "joined" message goes to the channel: guests are everywhere, and don't
-/// see each other.
-async fn add_to_channel(
-    tenant: &TenantContext,
-    state: &Arc<AppState>,
-    channel: Uuid,
-    only: Option<&[u8]>,
-) -> anyhow::Result<()> {
-    let added = state
-        .db
-        .add_guests_to_channel(Scope::Channel(tenant.community(), channel), only)
-        .await?;
-    if added.is_empty() {
-        return Ok(());
-    }
-    for guest in &added {
-        state.invalidate_membership(tenant, channel, guest);
-    }
-    emit_group_discovery_events(tenant, state, channel).await?;
-    for guest in &added {
-        emit_membership_notification(
-            tenant,
-            state,
-            channel,
-            guest,
-            guest,
-            KIND_MEMBER_ADDED_NOTIFICATION,
-        )
-        .await?;
-    }
-    Ok(())
 }
 
 /// What follows a role change into or out of `guest`: the person's channels
@@ -369,9 +632,6 @@ pub(crate) async fn after_role_change(
         state.invalidate_membership(tenant, channel, pubkey);
         emit_group_discovery_events(tenant, state, channel).await?;
     }
-    if state.is_guest_cached(tenant.community(), pubkey).await? {
-        join_public_channels(tenant, state, pubkey).await?;
-    }
     state
         .revoke_live_access(
             tenant,
@@ -389,12 +649,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_guest_sends_four_kinds_and_nothing_else() {
+    fn a_guest_sends_five_kinds_and_nothing_else() {
         let allowed: Vec<u32> = (0..=65_535).filter(|kind| guest_may_send(*kind)).collect();
         assert_eq!(
             allowed,
             [
                 KIND_PROFILE,
+                KIND_NIP29_LEAVE_REQUEST,
                 KIND_PRESENCE_UPDATE,
                 KIND_NIP43_LEAVE_REQUEST,
                 KIND_READ_STATE
@@ -419,6 +680,97 @@ mod tests {
 
     const CHANNEL: &str = "4ecc1e7d-7049-4a87-a45b-c30935ba7a40";
 
+    fn view<'a>(
+        reader: &Keys,
+        community_guest: bool,
+        people_shown_in: &[&str],
+        filters: &'a [Filter],
+        relay: &'a Keys,
+    ) -> ReaderView<'a> {
+        let shown = people_shown_in.iter().map(|id| id.parse().expect("id"));
+        ReaderView::new(
+            reader.public_key(),
+            community_guest,
+            shown.collect(),
+            filters,
+            relay,
+        )
+    }
+
+    fn community_guest<'a>(
+        reader: &Keys,
+        people_shown_in: &[&str],
+        filters: &'a [Filter],
+        relay: &'a Keys,
+    ) -> ReaderView<'a> {
+        view(reader, true, people_shown_in, filters, relay)
+    }
+
+    #[test]
+    fn the_channel_role_alone_shows_who_is_in_a_channel() {
+        let (relay, reader, other) = (Keys::generate(), Keys::generate(), Keys::generate());
+        let them = other.public_key().to_hex();
+        let joined = serde_json::json!({ "type": "member_joined", "actor": them }).to_string();
+        let h: &[&str] = &["h", CHANNEL];
+        let naming = [
+            event(
+                &relay,
+                KIND_NIP29_GROUP_MEMBERS,
+                &[&["d", CHANNEL], &["p", &them]],
+                "",
+            ),
+            event(
+                &relay,
+                KIND_NIP29_GROUP_ADMINS,
+                &[&["d", CHANNEL], &["p", &them]],
+                "",
+            ),
+            event(&other, KIND_NIP29_PUT_USER, &[h, &["p", &them]], ""),
+            event(&other, KIND_NIP29_REMOVE_USER, &[h, &["p", &them]], ""),
+            event(&other, KIND_NIP29_LEAVE_REQUEST, &[h], ""),
+            event(&relay, KIND_SYSTEM_MESSAGE, &[h], &joined),
+        ];
+        let filters = filter(serde_json::json!({}));
+        for in_community in [true, false] {
+            for (shown_in, sees) in [(&[CHANNEL][..], true), (&[][..], false)] {
+                let view = view(&reader, in_community, shown_in, &filters, &relay);
+                for event in &naming {
+                    let told = view.show(event).is_some_and(|shown| {
+                        serde_json::to_string(shown.as_ref())
+                            .expect("json")
+                            .contains(&them)
+                    });
+                    assert_eq!(told, sees, "guest {in_community}, kind {}", event.kind);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_member_of_the_community_keeps_everything_outside_channels() {
+        let (relay, member, other) = (Keys::generate(), Keys::generate(), Keys::generate());
+        let filters = filter(serde_json::json!({}));
+        let view = view(&member, false, &[], &filters, &relay);
+        for kind in [KIND_PROFILE, KIND_USER_STATUS, KIND_NIP43_MEMBERSHIP_LIST] {
+            assert!(view.show(&event(&other, kind, &[], "{}")).is_some());
+        }
+        let group: &[&[&str]] = &[&["d", CHANNEL], &["t", "group"]];
+        let list = event(&relay, KIND_NIP29_GROUP_MEMBERS, group, "");
+        assert!(matches!(view.show(&list), Some(Cow::Borrowed(_))));
+    }
+
+    #[test]
+    fn counts_that_could_name_people_are_checked_event_by_event() {
+        for (asked, checked) in [
+            (serde_json::json!({"kinds": [39002]}), true),
+            (serde_json::json!({"kinds": [9, 9000]}), true),
+            (serde_json::json!({}), true),
+            (serde_json::json!({"kinds": [9, 40099]}), false),
+        ] {
+            assert_eq!(count_can_name_people(&filter(asked)[0]), checked);
+        }
+    }
+
     #[test]
     fn a_member_list_holds_only_the_guest_and_never_confirms_others() {
         let (relay, guest, other) = (Keys::generate(), Keys::generate(), Keys::generate());
@@ -435,7 +787,7 @@ mod tests {
         );
         let show = |asked: Value| {
             let filters = filter(asked);
-            GuestView::new(guest.public_key(), &filters, &relay)
+            community_guest(&guest, &[], &filters, &relay)
                 .show(&list)
                 .map(Cow::into_owned)
         };
@@ -460,7 +812,7 @@ mod tests {
             "",
         );
         let filters = filter(serde_json::json!({"kinds": [13534]}));
-        let own = GuestView::new(guest.public_key(), &filters, &relay)
+        let own = community_guest(&guest, &[], &filters, &relay)
             .show(&community)
             .expect("own line")
             .into_owned();
@@ -488,7 +840,7 @@ mod tests {
                 (serde_json::json!({"kinds": [kind], "search": "a"}), false),
             ] {
                 let filters = filter(asked.clone());
-                let view = GuestView::new(guest.public_key(), &filters, &relay);
+                let view = community_guest(&guest, &[], &filters, &relay);
                 assert_eq!(view.show(&person).is_some(), shown, "{asked}");
             }
         }
@@ -498,7 +850,7 @@ mod tests {
     fn channels_are_read_without_their_comings_and_goings() {
         let (relay, guest, other) = (Keys::generate(), Keys::generate(), Keys::generate());
         let filters = filter(serde_json::json!({}));
-        let view = GuestView::new(guest.public_key(), &filters, &relay);
+        let view = community_guest(&guest, &[], &filters, &relay);
         let h: &[&[&str]] = &[&["h", CHANNEL]];
         assert!(view.show(&event(&other, 9, h, "hello")).is_some());
         let notice = |kind: &str| {
@@ -521,7 +873,7 @@ mod tests {
         let (relay, guest) = (Keys::generate(), Keys::generate());
         let me = guest.public_key().to_hex();
         let filters = filter(serde_json::json!({}));
-        let view = GuestView::new(guest.public_key(), &filters, &relay);
+        let view = community_guest(&guest, &[], &filters, &relay);
         for kind in [
             KIND_NIP29_GROUP_METADATA,
             KIND_NIP29_GROUP_ADMINS,
@@ -540,7 +892,7 @@ mod tests {
     fn what_lies_outside_channels_is_hidden_unless_named() {
         let (relay, guest, other) = (Keys::generate(), Keys::generate(), Keys::generate());
         let filters = filter(serde_json::json!({}));
-        let view = GuestView::new(guest.public_key(), &filters, &relay);
+        let view = community_guest(&guest, &[], &filters, &relay);
         let shown: Vec<u32> = (0..=65_535)
             .filter(|kind| {
                 !matches!(*kind, KIND_NIP29_GROUP_MEMBERS | KIND_NIP29_GROUP_ADMINS)

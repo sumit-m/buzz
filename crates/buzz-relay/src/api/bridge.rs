@@ -1941,12 +1941,10 @@ async fn query_events_authed(
     let Json(answer) = query_member_events(state, tenant, body, caller)
         .await
         .map_err(IntoResponse::into_response)?;
-    if guest {
-        return crate::handlers::guests::limit_answer(state, pubkey, body, answer)
-            .map(Json)
-            .map_err(IntoResponse::into_response);
-    }
-    Ok(Json(answer))
+    crate::handlers::guests::limit_answer(state, tenant, pubkey, guest, body, answer)
+        .await
+        .map(Json)
+        .map_err(IntoResponse::into_response)
 }
 
 /// The rest of [`query_events_authed`], once the caller is admitted as a relay member.
@@ -2859,8 +2857,10 @@ async fn count_member_events(
         // Force per-event fallback for filters that can match a shared-gated
         // kind — the fast SQL count_events() path has no per-event gate and
         // would over-count foreign unshared events (existence leak).
+        // LOCAL DIVERGENCE (sumit-m/buzz): or kinds that say who is in a channel.
         let needs_shared_gate_filtering =
-            crate::handlers::req::filter_can_match_shared_gated_kinds(filter);
+            crate::handlers::req::filter_can_match_shared_gated_kinds(filter)
+                || crate::handlers::guests::count_can_name_people(filter);
 
         // If filter targets a specific channel, verify access.
         if crate::handlers::req::extract_channel_ids_from_filters(std::slice::from_ref(filter))
@@ -2929,6 +2929,15 @@ async fn count_member_events(
                                 "count filter requires narrower constraints",
                             ));
                         }
+                        let view = crate::handlers::guests::ReaderView::load(
+                            state,
+                            tenant.community(),
+                            pubkey,
+                            false,
+                            std::slice::from_ref(filter),
+                            stored_events.iter().map(|stored| &stored.event),
+                        )
+                        .await;
                         for se in stored_events {
                             if !buzz_core::filter::filters_match(std::slice::from_ref(filter), &se)
                             {
@@ -2937,7 +2946,8 @@ async fn count_member_events(
                             if !crate::handlers::req::event_visible_to_reader(
                                 &se.event,
                                 &pubkey_bytes,
-                            ) {
+                            ) || view.show(&se.event).is_none()
+                            {
                                 continue;
                             }
                             total += 1;
@@ -3002,6 +3012,15 @@ async fn count_member_events(
                                 "count filter requires narrower constraints",
                             ));
                         }
+                        let view = crate::handlers::guests::ReaderView::load(
+                            state,
+                            tenant.community(),
+                            pubkey,
+                            false,
+                            std::slice::from_ref(filter),
+                            stored_events.iter().map(|stored| &stored.event),
+                        )
+                        .await;
                         for se in stored_events {
                             if !buzz_core::filter::filters_match(std::slice::from_ref(filter), &se)
                             {
@@ -3010,7 +3029,8 @@ async fn count_member_events(
                             if !crate::handlers::req::event_visible_to_reader(
                                 &se.event,
                                 &pubkey_bytes,
-                            ) {
+                            ) || view.show(&se.event).is_none()
+                            {
                                 continue;
                             }
                             total += 1;

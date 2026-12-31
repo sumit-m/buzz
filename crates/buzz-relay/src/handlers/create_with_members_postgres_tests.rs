@@ -71,6 +71,21 @@ async fn create_adds_its_p_tags_as_members() {
     let tenant = community(&state, "create-members").await;
     let (creator, agent) = (Keys::generate(), Keys::generate());
     let channel_id = Uuid::new_v4();
+    // LOCAL DIVERGENCE (sumit-m/buzz): a known agent starts as `bot`.
+    let agent_bytes = agent.public_key().to_bytes().to_vec();
+    let home = || Scope::Home(tenant.community());
+    for key in [&agent, &creator] {
+        state
+            .db
+            .ensure_user(home(), key.public_key().as_bytes())
+            .await
+            .expect("a user row");
+    }
+    state
+        .db
+        .set_agent_owner(home(), &agent_bytes, creator.public_key().as_bytes())
+        .await
+        .expect("the agent's owner");
 
     let result = ingest(
         &state,
@@ -87,7 +102,7 @@ async fn create_adds_its_p_tags_as_members() {
             creator.public_key().to_bytes().to_vec(),
             "owner".to_string(),
         ),
-        (agent.public_key().to_bytes().to_vec(), "member".to_string()),
+        (agent.public_key().to_bytes().to_vec(), "bot".to_string()),
     ];
     expected.sort();
     assert_eq!(roles(&state, &tenant, channel_id).await, expected);

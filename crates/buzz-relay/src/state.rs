@@ -1118,15 +1118,12 @@ impl ConnectionManager {
         }
     }
 
-    /// LOCAL DIVERGENCE (sumit-m/buzz): the key of `conn_id` when it reads as
-    /// a guest.
-    pub(crate) fn guest(&self, conn_id: Uuid) -> Option<nostr::PublicKey> {
-        let entry = self.connections.get(&conn_id)?;
-        if !entry.guest.load(Ordering::Acquire) {
-            return None;
-        }
-        let pubkey = entry.authenticated_pubkey.read().ok()?;
-        nostr::PublicKey::from_slice(pubkey.as_deref()?).ok()
+    /// LOCAL DIVERGENCE (sumit-m/buzz): whether `conn_id` reads as a guest of
+    /// the community.
+    pub(crate) fn reads_as_guest(&self, conn_id: Uuid) -> bool {
+        self.connections
+            .get(&conn_id)
+            .is_some_and(|entry| entry.guest.load(Ordering::Acquire))
     }
 
     /// Mark `conn_id` admitted, once AUTH has succeeded.

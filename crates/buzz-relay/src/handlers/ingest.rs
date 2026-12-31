@@ -1197,14 +1197,14 @@ pub(crate) async fn may_post(
     is_member: bool,
     write: ChannelWrite,
 ) -> Result<bool, buzz_db::DbError> {
-    // LOCAL DIVERGENCE (sumit-m/buzz): guests only read, also where anyone
-    // may post without joining.
-    if write != ChannelWrite::Membership
-        && state.is_guest_cached(community_id, pubkey_bytes).await?
-    {
-        return Ok(false);
-    }
     if !is_member {
+        // LOCAL DIVERGENCE (sumit-m/buzz): a guest of the community posts
+        // nowhere on joining's account; joining makes them a guest.
+        if write != ChannelWrite::Membership
+            && state.is_guest_cached(community_id, pubkey_bytes).await?
+        {
+            return Ok(false);
+        }
         let open_for_all =
             non_member_may_post(&channel.visibility, &channel.join_role, channel.admin_adds);
         if open_for_all && write == ChannelWrite::Chat {
@@ -2712,8 +2712,6 @@ pub(crate) async fn enforce_write_restriction(
     kind: u32,
     pubkey: &nostr::PublicKey,
 ) -> Result<(), IngestError> {
-    // LOCAL DIVERGENCE (sumit-m/buzz): guests only read.
-    super::guests::enforce_guest_writes(state, tenant, kind, pubkey).await?;
     enforce_write_restriction_for_action(state, tenant, pubkey, allowed_while_timed_out(kind)).await
 }
 
@@ -3301,8 +3299,8 @@ async fn ingest_event_in_mode(
     // (commands, feedback, reports, moderation) so no write returns ahead of it.
     let allowed_during_timeout = allowed_while_timed_out(kind_u32)
         || (kind_u32 == KIND_AGENT_ROLE_GRANT && super::agent_grant::is_retirement(&event));
-    // LOCAL DIVERGENCE (sumit-m/buzz): guests only read.
-    super::guests::enforce_guest_writes(state, tenant, kind_u32, auth.pubkey()).await?;
+    // LOCAL DIVERGENCE (sumit-m/buzz): what the guest roles leave to send.
+    super::guests::enforce_guest_writes(state, tenant, &event, auth.pubkey()).await?;
     enforce_write_restriction_for_action(state, tenant, auth.pubkey(), allowed_during_timeout)
         .await?;
 

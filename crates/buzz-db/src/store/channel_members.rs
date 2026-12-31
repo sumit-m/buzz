@@ -260,10 +260,7 @@ impl ChannelMembershipLocks<'_> {
         sqlx::query(concat!(
             r#"
             INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by)
-            VALUES ($1, $2, $3, "#,
-            // LOCAL DIVERGENCE (sumit-m/buzz): a guest stays one.
-            super::guests::channel_role_sql!("$3"),
-            r#", $4)
+            VALUES ($1, $2, $3, 'member'::member_role, $4)
             ON CONFLICT (community_id, channel_id, pubkey) DO UPDATE SET
                 sync_modified_at = CASE WHEN channel_members.removed_at IS NOT NULL
                     OR (channel_members.role::text IS DISTINCT FROM EXCLUDED.role::text
@@ -1086,9 +1083,11 @@ async fn put_members_on(
     .map(|row| Ok((row.try_get("pubkey")?, row.try_get("role")?)))
     .collect::<Result<_>>()?;
 
-    // LOCAL DIVERGENCE (sumit-m/buzz): a guest of the community is a guest in every channel.
+    // LOCAL DIVERGENCE (sumit-m/buzz): owners and admins add people and change
+    // roles; see `channel_admission`.
     let keys: Vec<Vec<u8>> = targets.iter().map(|t| t.pubkey.to_vec()).collect();
-    let guests = super::guests::guests_among(tx.conn(), community_id, &keys).await?;
+    let admission =
+        super::channel_admission::Admission::load(tx.conn(), community_id, &channel, &keys).await?;
 
     // Owners gained (+) or lost (-) by the decisions so far, against the count
     // before this call, which is read only if a demotion needs it.
@@ -1129,17 +1128,18 @@ async fn put_members_on(
                 target_is_actor: actor == target.pubkey,
                 target_role: current_role.as_deref(),
                 requested: target.requested,
+            })
+            // LOCAL DIVERGENCE (sumit-m/buzz): see `admission` above.
+            .and_then(|role| {
+                let put = super::channel_admission::Candidate {
+                    key: target.pubkey,
+                    actor,
+                    actor_role,
+                    current: current_role.as_deref(),
+                    requested: target.requested,
+                };
+                admission.decide(&put, role)
             }) {
-                // LOCAL DIVERGENCE (sumit-m/buzz): see `guests` above.
-                Ok(role) if guests.contains(target.pubkey) => {
-                    if current_role.is_some() && role != MemberRole::Guest {
-                        decided.push(Err(DbError::AccessDenied(
-                            super::guests::PROMOTION_REFUSAL.to_string(),
-                        )));
-                        continue;
-                    }
-                    MemberRole::Guest
-                }
                 Ok(role) => role,
                 Err(denial) => {
                     decided.push(Err(DbError::AccessDenied(
@@ -1255,7 +1255,8 @@ fn member_put_denial_message(denial: buzz_core::channel::MemberPutDenial) -> &'s
         D::OwnershipChange => "only owners may grant ownership or change an owner's role",
         D::GuestCannotAdd => "only members can add people in this channel",
         D::SelfJoinAboveJoinRole => {
-            "joining this channel gives the guest role; ask a member to make you a member"
+            // LOCAL DIVERGENCE (sumit-m/buzz): members change no roles.
+            "joining this channel gives the guest role; ask an owner or admin to make you a member"
         }
         D::RoleChange => "only owners/admins may change an active member's role",
         D::AdminOnlyAdds => "only owners and admins can add people to this channel",
@@ -2643,7 +2644,7 @@ async fn get_active_role_tx(
 }
 
 /// Transaction-aware variant of [`get_channel`].
-async fn get_channel_tx(
+pub(crate) async fn get_channel_tx(
     tx: &mut PgConnection,
     community_id: CommunityId,
     channel_id: Uuid,
@@ -5048,12 +5049,11 @@ mod postgres_tests {
         );
     }
 
-    /// A member may promote a guest to member, as they may add a new member.
-    /// They still cannot grant an elevated role, and a guest or non-member
-    /// cannot promote anyone.
+    /// LOCAL DIVERGENCE (sumit-m/buzz): only owners and admins change a role.
+    /// Upstream lets a member make a guest a member.
     #[tokio::test]
     #[ignore = "requires Postgres"]
-    async fn member_may_promote_a_guest_to_member_only() {
+    async fn only_owners_and_admins_change_a_role() {
         let pool = setup_pool().await;
         let community_id = make_test_community(&pool).await;
         let community = CommunityId::from_uuid(community_id);
@@ -5098,6 +5098,7 @@ mod postgres_tests {
         for (actor, role) in [
             (&other_guest, MemberRole::Member),
             (&outsider, MemberRole::Member),
+            (&member, MemberRole::Member),
             (&member, MemberRole::Admin),
         ] {
             let err = add_member(&pool, community, channel.id, &guest, role, Some(actor))
@@ -5112,16 +5113,15 @@ mod postgres_tests {
             channel.id,
             &guest,
             MemberRole::Member,
-            Some(&member),
+            Some(&owner),
         )
         .await
-        .expect("a member may promote a guest");
+        .expect("the owner promotes a guest");
         let role = get_member_role(&pool, community, channel.id, &guest)
             .await
             .expect("read role");
         assert_eq!(role.as_deref(), Some("member"));
 
-        // Promotion is one way: the member cannot demote them again.
         let err = add_member(
             &pool,
             community,
@@ -5133,43 +5133,6 @@ mod postgres_tests {
         .await
         .expect_err("a member cannot demote a member");
         assert!(matches!(err, DbError::AccessDenied(_)), "{err:?}");
-
-        // Roles mean the same for agents: any member may raise a guest
-        // agent, not only its owner.
-        let agent = random_pubkey();
-        let agent_owner = random_pubkey();
-        for pk in [&agent, &agent_owner] {
-            ensure_user(&pool, community, pk)
-                .await
-                .expect("ensure user");
-        }
-        set_agent_owner(&pool, community, &agent, &agent_owner)
-            .await
-            .expect("set agent owner");
-        add_member(
-            &pool,
-            community,
-            channel.id,
-            &agent,
-            MemberRole::Guest,
-            None,
-        )
-        .await
-        .expect("agent joins as guest");
-        add_member(
-            &pool,
-            community,
-            channel.id,
-            &agent,
-            MemberRole::Member,
-            Some(&member),
-        )
-        .await
-        .expect("any member may raise a guest agent");
-        let role = get_member_role(&pool, community, channel.id, &agent)
-            .await
-            .expect("read role");
-        assert_eq!(role.as_deref(), Some("member"));
     }
 
     /// `put_members` decides each person as though each were its own write:

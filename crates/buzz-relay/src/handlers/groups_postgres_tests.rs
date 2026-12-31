@@ -642,8 +642,8 @@ async fn a_group_with_admin_adds_off_follows_channel_rules() {
         .await;
         outcomes.push((promote.is_ok(), make_admin.is_ok()));
     }
-    // Promoting a guest is allowed and handing out admin is not, in both.
-    assert_eq!(outcomes, [(true, false), (true, false)]);
+    // LOCAL DIVERGENCE (sumit-m/buzz): a member changes no role, in either.
+    assert_eq!(outcomes, [(false, false), (false, false)]);
 }
 
 /// With `admin_adds` on, as it is by default, a non-member's kind:9021 is

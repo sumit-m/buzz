@@ -2945,8 +2945,6 @@ pub(crate) async fn persist_edit_metadata(
     for message in &system_messages {
         fan_out_system_message(tenant, state, channel_id, message).await;
     }
-    // LOCAL DIVERGENCE (sumit-m/buzz): the channel may have become public.
-    super::guests::fill_channel(tenant, state, channel_id).await;
     if unarchived {
         resubscribe_members_after_unarchive(tenant, state, channel_id, &actor_bytes).await;
     }
@@ -3340,8 +3338,6 @@ async fn handle_create_group(
         }
     }
 
-    // LOCAL DIVERGENCE (sumit-m/buzz): guests are in every public channel.
-    super::guests::fill_channel(tenant, state, channel.id).await;
     info!(channel_id = %channel.id, name = %name, "NIP-29 CREATE_GROUP processed");
     Ok(())
 }
@@ -3667,20 +3663,6 @@ async fn finish_default_channel_joins(
         return Ok(());
     };
     let pubkey = hex::decode(pubkey_hex)?;
-    // LOCAL DIVERGENCE (sumit-m/buzz): a guest is in every public channel, and
-    // no channel is told.
-    if state.is_guest_cached(tenant.community(), &pubkey).await? {
-        super::guests::join_public_channels(tenant, state, &pubkey).await?;
-        state
-            .db
-            .finish_default_channel_join(
-                Scope::Home(tenant.community()),
-                pubkey_hex,
-                admission.token,
-            )
-            .await?;
-        return Ok(());
-    }
     // Use the persisted original actor even when a retry comes from the member.
     let actor = admission
         .added_by

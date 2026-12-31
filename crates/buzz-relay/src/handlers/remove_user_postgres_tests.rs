@@ -276,6 +276,17 @@ async fn last_owner_agent_channel(
         ],
     )
     .await;
+    // LOCAL DIVERGENCE (sumit-m/buzz): people start as guests in a private channel.
+    buzz_db::channel_members::add_member(
+        state.db.pool(),
+        tenant.community(),
+        channel,
+        &human.public_key().to_bytes(),
+        buzz_db::channel::MemberRole::Member,
+        Some(&agent.public_key().to_bytes()),
+    )
+    .await
+    .expect("make a member");
     assert!(state
         .db
         .set_agent_owner(

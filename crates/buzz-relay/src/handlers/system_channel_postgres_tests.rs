@@ -2346,14 +2346,15 @@ async fn group_state_reads_by_relay_key_and_system_ids() {
         .sign_with_keys(&f.state.relay_keypair)
         .expect("sign");
     store_directly(&f, newest, &newest_roster).await;
-    let open_roster = group_state_id(&f, open, 39002).await;
     let either = json!({
         "kinds": [39002],
         "#p": [reader_hex, other.public_key().to_hex()],
         "#t": ["system"],
         "limit": 2,
     });
-    let expected = sorted(vec![mine_roster, open_roster]);
+    // LOCAL DIVERGENCE (sumit-m/buzz): the reader isn't in the open channel, so
+    // its roster doesn't answer for the other person.
+    let expected = vec![mine_roster];
     assert_eq!(
         sorted(req(&f, &reader, either.clone()).await),
         expected,

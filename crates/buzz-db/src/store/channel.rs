@@ -588,6 +588,13 @@ async fn insert_initial_channel_members(
     .execute(tx.conn())
     .await?;
 
+    // LOCAL DIVERGENCE (sumit-m/buzz): people start as when added later.
+    let channel =
+        crate::channel_members::get_channel_tx(tx.conn(), community_id, channel_id).await?;
+    let admission =
+        super::channel_admission::Admission::load(tx.conn(), community_id, &channel, members)
+            .await?;
+
     for member in members
         .iter()
         .filter(|member| member.as_slice() != created_by)
@@ -601,7 +608,7 @@ async fn insert_initial_channel_members(
         sqlx::query(
             r#"
             INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by)
-            VALUES ($1, $2, $3, 'member', $4)
+            VALUES ($1, $2, $3, $5::member_role, $4)
             ON CONFLICT (community_id, channel_id, pubkey) DO NOTHING
             "#,
         )
@@ -609,6 +616,12 @@ async fn insert_initial_channel_members(
         .bind(channel_id)
         .bind(member)
         .bind(created_by)
+        .bind(
+            admission
+                .starting_role(member)
+                .unwrap_or(MemberRole::Member)
+                .as_str(),
+        )
         .execute(tx.conn())
         .await?;
     }

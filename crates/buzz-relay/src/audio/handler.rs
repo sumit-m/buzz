@@ -13384,7 +13384,6 @@ mod tests {
             let add = tokio::spawn({
                 let pool = pool.clone();
                 let new_member_bytes = new_member_bytes.clone();
-                let inviter = member_key.public_key().to_bytes().to_vec();
                 async move {
                     buzz_db::channel_members::add_member(
                         &pool,
@@ -13392,7 +13391,8 @@ mod tests {
                         channel_id,
                         &new_member_bytes,
                         buzz_db::channel_members::MemberRole::Member,
-                        Some(&inviter),
+                        // LOCAL DIVERGENCE (sumit-m/buzz): members add nobody.
+                        None,
                     )
                     .await
                 }

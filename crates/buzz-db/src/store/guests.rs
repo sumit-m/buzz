@@ -1,13 +1,13 @@
 //! LOCAL DIVERGENCE (sumit-m/buzz): guests of a community.
 //!
-//! `relay_members.role = 'guest'` is the lowest community role. A guest is in
-//! every public channel and only reads: the channel role of a guest is
-//! `guest` in every channel, whatever was asked for. Someone who needs more
-//! becomes a member of the community first.
+//! `relay_members.role = 'guest'` is the lowest community role. A guest joins
+//! channels with the channel role `guest`. From there the two roles are apart:
+//! a channel's owners and admins may give a guest any role
+//! ([`super::channel_admission`]), who then does there what it allows.
 
 use std::collections::HashSet;
 
-use buzz_core::CommunityId;
+use buzz_core::{governance::RepoCoordinate, CommunityId};
 use buzz_datastore_tracing::datastore_span;
 use uuid::Uuid;
 
@@ -16,12 +16,8 @@ use crate::{observability, Db, ReadAt, Result, Scope};
 /// The community role of a guest.
 pub const GUEST: &str = "guest";
 
-/// Why a guest's role in a channel can't be raised.
-pub(crate) const PROMOTION_REFUSAL: &str =
-    "guests can only read; make them a member of the community first";
-
-/// SQL for the channel role of a person who would be a member: `guest` for a
-/// guest of the community. `$1` is the community, `$key` the person's bytes.
+/// SQL for the role of a person in a direct message: `guest` for a guest of
+/// the community. `$1` is the community, `$key` the person's bytes.
 macro_rules! channel_role_sql {
     ($key:literal) => {
         concat!(
@@ -59,7 +55,8 @@ pub(crate) async fn guests_among(
 
 /// Bring the channel roles of `pubkey` in line with a community role just
 /// written on `conn`. A new guest keeps their channels at `guest`; a guest
-/// made a member gets, in public channels, the role that joining gives.
+/// made a member gets, in public channels, the role that joining gives. This
+/// happens once, at the change; later the channel roles go their own way.
 pub(crate) async fn align_channel_roles(
     conn: &mut sqlx::PgConnection,
     community: CommunityId,
@@ -113,26 +110,89 @@ impl Db {
         Ok(ReadAt { value, read_at })
     }
 
-    /// The channels every guest is in: public, listed, not archived.
+    /// Which of `readers` see who else is in which of the scope's channels:
+    /// those who are in the channel as more than a guest.
     ///
-    /// Scope: [`Scope::Home`].
-    #[datastore_span(name = "list_guest_channels", system = "postgresql")]
-    pub async fn list_guest_channels(&self, scope: Scope) -> Result<Vec<Uuid>> {
-        let community = scope.home_key()?;
+    /// Scope: [`Scope::Channels`].
+    #[datastore_span(name = "readers_seeing_people", system = "postgresql")]
+    pub async fn readers_seeing_people(
+        &self,
+        scope: Scope,
+        readers: &[Vec<u8>],
+    ) -> Result<HashSet<(Uuid, Vec<u8>)>> {
+        let (community, channels) = scope.channels_key()?;
+        if channels.is_empty() || readers.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let mut conn = observability::acquire_writer(
+            &self.pool,
+            observability::WriterOperation::Authorization,
+        )
+        .await?;
+        let rows: Vec<(Uuid, Vec<u8>)> = sqlx::query_as(
+            "SELECT channel_id, pubkey FROM channel_members \
+             WHERE community_id = $1 AND channel_id = ANY($2) AND pubkey = ANY($3) \
+               AND removed_at IS NULL AND role::text NOT IN ('guest', 'writer')",
+        )
+        .bind(community.as_uuid())
+        .bind(channels)
+        .bind(readers)
+        .fetch_all(&mut *conn)
+        .await?;
+        Ok(rows.into_iter().collect())
+    }
+
+    /// Whether the scope's user may post in any channel.
+    ///
+    /// Scope: [`Scope::User`].
+    #[datastore_span(name = "posts_in_some_channel", system = "postgresql")]
+    pub async fn posts_in_some_channel(&self, scope: Scope) -> Result<bool> {
+        let (community, pubkey) = scope.user_key()?;
+        let mut conn = observability::acquire_writer(
+            &self.pool,
+            observability::WriterOperation::Authorization,
+        )
+        .await?;
+        // scope-lint: roster: a file is uploaded before its channel is known
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM channel_members m JOIN channels c \
+               ON c.community_id = m.community_id AND c.id = m.channel_id \
+             WHERE m.community_id = $1 AND m.pubkey = $2 AND m.removed_at IS NULL \
+               AND m.role <> 'guest' AND c.channel_type <> 'group' AND c.deleted_at IS NULL)",
+        )
+        .bind(community.as_uuid())
+        .bind(pubkey.to_bytes().as_slice())
+        .fetch_one(&mut *conn)
+        .await?)
+    }
+
+    /// The scope's user's role in the channel `repo` belongs to; `None` when
+    /// they are not in it, or the repository has no channel.
+    ///
+    /// Scope: [`Scope::User`].
+    #[datastore_span(name = "role_at_repo", system = "postgresql")]
+    pub async fn role_at_repo(
+        &self,
+        scope: Scope,
+        repo: &RepoCoordinate,
+    ) -> Result<Option<String>> {
+        let (community, pubkey) = scope.user_key()?;
         let mut conn = observability::acquire_writer(
             &self.pool,
             observability::WriterOperation::Authorization,
         )
         .await?;
         Ok(sqlx::query_scalar(
-            "SELECT id FROM channels \
-             WHERE community_id = $1 AND visibility = 'open' AND NOT unlisted \
-               AND channel_type IN ('stream', 'forum') \
-               AND archived_at IS NULL AND deleted_at IS NULL \
-             ORDER BY created_at",
+            "SELECT m.role::text FROM git_repo_names r JOIN channel_members m \
+               ON m.community_id = r.community_id AND m.channel_id = r.channel_id \
+             WHERE r.community_id = $1 AND r.repo_id = $2 AND r.owner_pubkey = $3 \
+               AND m.pubkey = $4 AND m.removed_at IS NULL",
         )
         .bind(community.as_uuid())
-        .fetch_all(&mut *conn)
+        .bind(&repo.name)
+        .bind(&repo.owner)
+        .bind(pubkey.to_bytes().as_slice())
+        .fetch_optional(&mut *conn)
         .await?)
     }
 
@@ -156,49 +216,5 @@ impl Db {
         .bind(pubkey.to_bytes().as_slice())
         .fetch_all(&mut *conn)
         .await?)
-    }
-
-    /// Put the community's guests, or only `pubkey`, into a public channel,
-    /// and return those who were not in it. Does nothing in a channel that
-    /// [`Db::list_guest_channels`] leaves out.
-    ///
-    /// Scope: [`Scope::Channel`].
-    #[datastore_span(name = "add_guests_to_channel", system = "postgresql")]
-    pub async fn add_guests_to_channel(
-        &self,
-        scope: Scope,
-        pubkey: Option<&[u8]>,
-    ) -> Result<Vec<Vec<u8>>> {
-        let (community, channel) = scope.channel_key()?;
-        let mut tx = crate::begin_community_write_transaction(
-            &self.pool,
-            community,
-            observability::WriterOperation::EventWrite,
-        )
-        .await?;
-        crate::channel_members::lock_channel_for_member_put(&mut tx, channel).await?;
-        // scope-lint: roster: guests are in every public channel
-        let added = sqlx::query_scalar(
-            "INSERT INTO channel_members (community_id, channel_id, pubkey, role) \
-             SELECT c.community_id, c.id, decode(g.pubkey, 'hex'), 'guest' \
-             FROM channels c JOIN relay_members g ON g.community_id = c.community_id \
-             WHERE c.community_id = $1 AND c.id = $2 AND g.role = 'guest' \
-               AND ($3::text IS NULL OR g.pubkey = $3) \
-               AND c.visibility = 'open' AND NOT c.unlisted \
-               AND c.channel_type IN ('stream', 'forum') \
-               AND c.archived_at IS NULL AND c.deleted_at IS NULL \
-             ON CONFLICT (community_id, channel_id, pubkey) DO UPDATE SET \
-               role = 'guest', removed_at = NULL, removed_by = NULL, \
-               sync_modified_at = clock_timestamp(), member_since = clock_timestamp() \
-             WHERE channel_members.removed_at IS NOT NULL \
-             RETURNING pubkey",
-        )
-        .bind(community.as_uuid())
-        .bind(channel)
-        .bind(pubkey.map(hex::encode))
-        .fetch_all(tx.conn())
-        .await?;
-        tx.commit().await?;
-        Ok(added)
     }
 }

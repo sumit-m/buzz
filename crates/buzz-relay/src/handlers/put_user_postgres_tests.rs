@@ -177,7 +177,8 @@ async fn put_user_adds_each_person_and_reports_each_result() {
         role_of(&state, &tenant, channel_id, &person)
             .await
             .as_deref(),
-        Some("member")
+        // LOCAL DIVERGENCE (sumit-m/buzz): the start in a private channel.
+        Some("guest")
     );
     assert_eq!(
         role_of(&state, &tenant, channel_id, &bot).await.as_deref(),
@@ -345,6 +346,13 @@ async fn put_user_checks_each_persons_role_for_the_actor() {
     )
     .await;
 
+    // LOCAL DIVERGENCE (sumit-m/buzz): members add nobody, so an admin does.
+    let member_hex = member.public_key().to_hex();
+    let make_admin = put_user(&owner, channel_id, &[&[&member_hex, "admin"]], &[]);
+    ingest(&state, &tenant, make_admin, &owner)
+        .await
+        .expect("make an admin");
+
     let (promoted_hex, plain_hex) = (promoted.public_key().to_hex(), plain.public_key().to_hex());
     let result = ingest(
         &state,
@@ -352,7 +360,7 @@ async fn put_user_checks_each_persons_role_for_the_actor() {
         put_user(
             &member,
             channel_id,
-            &[&[&promoted_hex, "admin"], &[&plain_hex]],
+            &[&[&promoted_hex, "owner"], &[&plain_hex]],
             &[],
         ),
         &member,
@@ -364,7 +372,7 @@ async fn put_user_checks_each_persons_role_for_the_actor() {
         serde_json::json!({
             "added": [plain_hex],
             "rejected": [{
-                "reason": "only owners/admins may grant elevated roles",
+                "reason": "only owners may grant ownership or change an owner's role",
                 "pubkeys": [promoted_hex],
             }],
         })

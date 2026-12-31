@@ -67,7 +67,8 @@ pub enum ChannelAuthzError {
     GuestCannotAdd,
     /// A non-member adding themselves asked for a role above the channel's
     /// `join_role`.
-    #[error("joining this channel gives the guest role; ask a member to make you a member")]
+    // LOCAL DIVERGENCE (sumit-m/buzz): members change no roles.
+    #[error("joining this channel gives the guest role; ask an owner or admin to make you a member")]
     SelfJoinAboveJoinRole,
     /// The channel has `admin_adds` on and the actor is not an owner or
     /// admin.
@@ -1095,7 +1096,7 @@ mod tests {
             ),
             (
                 ChannelAuthzError::SelfJoinAboveJoinRole,
-                "joining this channel gives the guest role; ask a member to make you a member",
+                "joining this channel gives the guest role; ask an owner or admin to make you a member",
             ),
         ];
 

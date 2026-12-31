@@ -810,6 +810,10 @@ pub async fn handle_admitted_req(
                 );
             }
 
+            // LOCAL DIVERGENCE (sumit-m/buzz): guests see less.
+            let Some(view) = view_for(&state, &conn, &pubkey_bytes, filter, &events).await else {
+                continue;
+            };
             for stored in &events {
                 // Per-filter NIP-01 matching — use the current filter only, not the
                 // full filter set. OR semantics across filters are handled by the outer
@@ -833,8 +837,7 @@ pub async fn handle_admitted_req(
                 if !event_visible_to_reader(&stored.event, &pubkey_bytes) {
                     continue;
                 }
-                // LOCAL DIVERGENCE (sumit-m/buzz): guests see less.
-                let Some(shown) = shown_to(&state, conn_id, filter, &stored.event) else {
+                let Some(shown) = view.show(&stored.event) else {
                     continue;
                 };
 
@@ -1063,21 +1066,26 @@ pub(crate) fn build_search_channel_scope_filter(
     })
 }
 
-/// LOCAL DIVERGENCE (sumit-m/buzz): `event` as the reader on `conn_id` sees
-/// it; for everyone but guests that is the event itself.
-fn shown_to<'e>(
-    state: &AppState,
-    conn_id: uuid::Uuid,
-    filter: &Filter,
-    event: &'e nostr::Event,
-) -> Option<std::borrow::Cow<'e, nostr::Event>> {
-    match state.conn_manager.guest(conn_id) {
-        None => Some(std::borrow::Cow::Borrowed(event)),
-        Some(guest) => {
-            super::guests::GuestView::new(guest, std::slice::from_ref(filter), &state.relay_keypair)
-                .show(event)
-        }
-    }
+/// LOCAL DIVERGENCE (sumit-m/buzz): how the reader on `conn` sees `events`.
+async fn view_for<'a>(
+    state: &'a AppState,
+    conn: &ConnectionState,
+    reader: &[u8],
+    filter: &'a Filter,
+    events: &[buzz_core::StoredEvent],
+) -> Option<super::guests::ReaderView<'a>> {
+    let reader = nostr::PublicKey::from_slice(reader).ok()?;
+    Some(
+        super::guests::ReaderView::load(
+            state,
+            conn.tenant.community(),
+            reader,
+            state.conn_manager.reads_as_guest(conn.conn_id),
+            std::slice::from_ref(filter),
+            events.iter().map(|stored| &stored.event),
+        )
+        .await,
+    )
 }
 
 /// Handle a NIP-50 search REQ: query Postgres FTS, fetch full events, deliver results, EOSE.
@@ -1337,6 +1345,11 @@ async fn handle_search_req(
                         .map(|ev| (ev.event.id.to_bytes(), ev))
                         .collect();
 
+                // LOCAL DIVERGENCE (sumit-m/buzz): guests see less.
+                let Some(view) = view_for(state, conn, reader_pubkey_bytes, filter, &events).await
+                else {
+                    continue;
+                };
                 for (id_array, _) in &hit_keys {
                     if emitted >= limit {
                         break;
@@ -1359,8 +1372,7 @@ async fn handle_search_req(
                     if !event_visible_to_reader(&stored.event, reader_pubkey_bytes) {
                         continue;
                     }
-                    // LOCAL DIVERGENCE (sumit-m/buzz): guests see less.
-                    let Some(shown) = shown_to(state, conn.conn_id, filter, &stored.event) else {
+                    let Some(shown) = view.show(&stored.event) else {
                         continue;
                     };
                     // Dedup AFTER acceptance — an event that fails filter A's constraints

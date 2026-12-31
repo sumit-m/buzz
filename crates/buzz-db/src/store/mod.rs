@@ -21,6 +21,7 @@ pub mod channel;
 /// Opt-in per-channel historical import jobs and batched event writes.
 pub mod channel_import;
 /// Channel membership and roster persistence.
+mod channel_admission;
 pub mod channel_members;
 /// A relay operator makes a person an owner of a channel.
 pub mod channel_owner_grant;

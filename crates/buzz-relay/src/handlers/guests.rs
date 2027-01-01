@@ -2,9 +2,10 @@
 //!
 //! A guest of the *community*, its lowest role, reads public channels and
 //! joins them as a guest; see [`buzz_db::guests`]. Outside channels a guest
-//! sends and sees next to nothing. Inside a channel only the *channel's* role counts, whatever the
-//! community role: its guests read and don't see who else is there, and
-//! neither do people who read a public channel without being in it.
+//! sends and sees next to nothing. Inside a channel only the *channel's* role
+//! counts, whatever the community role: its guests read and don't see who else
+//! is there, and neither do people who read a public channel without being in
+//! it.
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -17,14 +18,15 @@ use buzz_core::filter::filters_match;
 use buzz_core::governance::RepoCoordinate;
 use buzz_core::kind::{
     event_kind_u32, KIND_AGENT_PRESENCE, KIND_AGENT_PROFILE, KIND_CHANNEL_PINS, KIND_DELETION,
-    KIND_EMOJI_ENTRY, KIND_EMOJI_LIST, KIND_EMOJI_SET, KIND_HUDDLE_PARTICIPANT_JOINED,
-    KIND_HUDDLE_PARTICIPANT_LEFT, KIND_MEMBER_ADDED_NOTIFICATION, KIND_MEMBER_REMOVED_NOTIFICATION,
-    KIND_NIP29_GROUP_ADMINS, KIND_NIP29_GROUP_MEMBERS, KIND_NIP29_GROUP_METADATA,
-    KIND_NIP29_GROUP_ROLES, KIND_NIP29_JOIN_REQUEST, KIND_NIP29_LEAVE_REQUEST, KIND_NIP29_PUT_USER,
-    KIND_NIP29_REMOVE_USER, KIND_NIP43_LEAVE_REQUEST, KIND_NIP43_MEMBERSHIP_LIST,
-    KIND_PRESENCE_UPDATE, KIND_PROFILE, KIND_REACTION, KIND_READ_STATE, KIND_SCHEDULE_INSTRUCTION,
-    KIND_SYSTEM_MESSAGE, KIND_THREAD_SUMMARY, KIND_THREAD_WINDOW_BOUNDS, KIND_USER_STATUS,
-    KIND_VERIFIED_PROFILE, KIND_WINDOW_BOUNDS, KIND_WORKFLOW_DEF,
+    KIND_DM_HIDE, KIND_DM_VISIBILITY, KIND_EMOJI_ENTRY, KIND_EMOJI_LIST, KIND_EMOJI_SET,
+    KIND_HUDDLE_PARTICIPANT_JOINED, KIND_HUDDLE_PARTICIPANT_LEFT, KIND_MEMBER_ADDED_NOTIFICATION,
+    KIND_MEMBER_REMOVED_NOTIFICATION, KIND_NIP29_GROUP_ADMINS, KIND_NIP29_GROUP_MEMBERS,
+    KIND_NIP29_GROUP_METADATA, KIND_NIP29_GROUP_ROLES, KIND_NIP29_JOIN_REQUEST,
+    KIND_NIP29_LEAVE_REQUEST, KIND_NIP29_PUT_USER, KIND_NIP29_REMOVE_USER,
+    KIND_NIP43_LEAVE_REQUEST, KIND_NIP43_MEMBERSHIP_LIST, KIND_PRESENCE_UPDATE, KIND_PROFILE,
+    KIND_REACTION, KIND_READ_STATE, KIND_SCHEDULE_INSTRUCTION, KIND_SYSTEM_MESSAGE,
+    KIND_THREAD_SUMMARY, KIND_THREAD_WINDOW_BOUNDS, KIND_USER_STATUS, KIND_VERIFIED_PROFILE,
+    KIND_WINDOW_BOUNDS, KIND_WORKFLOW_DEF,
 };
 use buzz_core::{CommunityId, StoredEvent, TenantContext};
 use buzz_db::Scope;
@@ -42,8 +44,11 @@ use crate::state::AppState;
 /// What a guest is told when they send something.
 pub(crate) const READ_ONLY: &str = "restricted: guests can only read";
 
-/// The kinds a guest may send: their profile, read marks and settings, online
-/// state, and leaving a channel or the community. A kind added later is refused until it is named here.
+/// The kinds a guest may send outside channels: their profile, read marks and
+/// settings, online state, leaving a channel or the community, and putting a
+/// direct message out of their list. A scheduled message is checked by itself,
+/// when scheduled and when sent. A kind added later is refused until it is
+/// named here.
 fn guest_may_send(kind: u32) -> bool {
     matches!(
         kind,
@@ -52,6 +57,8 @@ fn guest_may_send(kind: u32) -> bool {
             | KIND_PRESENCE_UPDATE
             | KIND_NIP29_LEAVE_REQUEST
             | KIND_NIP43_LEAVE_REQUEST
+            | KIND_DM_HIDE
+            | KIND_SCHEDULE_INSTRUCTION
     )
 }
 
@@ -150,8 +157,6 @@ async fn may_send(
 ) -> buzz_db::Result<bool> {
     let place = match kind {
         KIND_WORKFLOW_DEF => None,
-        // Its message is checked by itself, when scheduled and when sent.
-        KIND_SCHEDULE_INSTRUCTION => return posts_somewhere(state, tenant, pubkey).await,
         KIND_REACTION | KIND_DELETION => place_of_target(state, tenant, event).await?,
         _ => place_of(kind, event),
     };
@@ -186,29 +191,6 @@ async fn may_send(
         Some(role) => super::ingest::role_may_post(Some(&role), ChannelWrite::Chat),
         None => !community_guest,
     })
-}
-
-/// Whether a guest of the community was raised in any channel.
-async fn posts_somewhere(
-    state: &AppState,
-    tenant: &TenantContext,
-    pubkey: &PublicKey,
-) -> buzz_db::Result<bool> {
-    state
-        .db
-        .posts_in_some_channel(Scope::User(tenant.community(), *pubkey))
-        .await
-}
-
-pub(crate) async fn may_upload(
-    state: &AppState,
-    tenant: &TenantContext,
-    pubkey: &PublicKey,
-) -> buzz_db::Result<bool> {
-    Ok(!state
-        .is_guest_cached(tenant.community(), pubkey.as_bytes())
-        .await?
-        || posts_somewhere(state, tenant, pubkey).await?)
 }
 
 /// Kinds that say who is in a channel, or came and went. A system message
@@ -484,6 +466,7 @@ fn shown_outside_channels(kind: u32) -> bool {
             | KIND_WINDOW_BOUNDS
             | KIND_THREAD_WINDOW_BOUNDS
             | KIND_CHANNEL_PINS
+            | KIND_DM_VISIBILITY
             | KIND_MEMBER_ADDED_NOTIFICATION
             | KIND_MEMBER_REMOVED_NOTIFICATION
             | KIND_EMOJI_SET
@@ -649,7 +632,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_guest_sends_five_kinds_and_nothing_else() {
+    fn a_guest_sends_these_kinds_and_nothing_else() {
         let allowed: Vec<u32> = (0..=65_535).filter(|kind| guest_may_send(*kind)).collect();
         assert_eq!(
             allowed,
@@ -658,7 +641,9 @@ mod tests {
                 KIND_NIP29_LEAVE_REQUEST,
                 KIND_PRESENCE_UPDATE,
                 KIND_NIP43_LEAVE_REQUEST,
-                KIND_READ_STATE
+                KIND_READ_STATE,
+                KIND_SCHEDULE_INSTRUCTION,
+                KIND_DM_HIDE
             ]
         );
     }

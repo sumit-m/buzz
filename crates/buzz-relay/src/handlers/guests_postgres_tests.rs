@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use buzz_core::kind::{
-    KIND_DELETION, KIND_DM_OPEN, KIND_GIT_PULL_REQUEST, KIND_NIP29_CREATE_GROUP,
+    KIND_DELETION, KIND_DM_HIDE, KIND_DM_OPEN, KIND_GIT_PULL_REQUEST, KIND_NIP29_CREATE_GROUP,
     KIND_NIP29_JOIN_REQUEST, KIND_NIP29_LEAVE_REQUEST, KIND_NIP29_PUT_USER,
     KIND_NIP43_LEAVE_REQUEST, KIND_PRESENCE_UPDATE, KIND_PROFILE, KIND_REACTION, KIND_READ_STATE,
     KIND_STREAM_MESSAGE, KIND_WORKFLOW_DEF, RELAY_ADMIN_ADD_MEMBER, RELAY_ADMIN_CHANGE_ROLE,
@@ -70,6 +70,25 @@ impl Fixture {
             .await
             .expect("a starter channel");
         channel
+    }
+
+    /// One between the community's owner and `who`.
+    async fn direct_message(&self, who: &Keys) -> Uuid {
+        let p = vec![strs(&["p", &who.public_key().to_hex()])];
+        let opened = ingest_event(
+            &self.state,
+            &self.tenant,
+            sign(&self.owner, KIND_DM_OPEN, p),
+            http_auth(&self.owner),
+        )
+        .await
+        .expect("open a direct message");
+        let answer = opened.message.trim_start_matches("response:");
+        let answer: serde_json::Value = serde_json::from_str(answer).expect("an answer");
+        answer["channel_id"]
+            .as_str()
+            .and_then(|id| id.parse().ok())
+            .expect("its channel")
     }
 
     async fn join(&self, channel: Uuid, who: &Keys) -> Result<(), IngestError> {
@@ -185,24 +204,6 @@ async fn a_guest_starts_as_one_and_is_raised_by_the_channels_owner() {
         assert_eq!(f.role(public, &guest).await.as_deref(), Some(role));
     }
     assert_eq!(f.role(private, &guest).await.as_deref(), Some("guest"));
-
-    f.send(
-        &f.owner,
-        KIND_DM_OPEN,
-        vec![strs(&["p", &guest.public_key().to_hex()])],
-    )
-    .await
-    .expect("open a direct message");
-    let channels = f
-        .state
-        .db
-        .list_channels_of(Scope::User(f.tenant.community(), guest.public_key()))
-        .await
-        .expect("channels of the guest");
-    assert_eq!(channels.len(), 3);
-    for channel in channels {
-        assert_eq!(f.role(channel, &guest).await.as_deref(), Some("guest"));
-    }
 }
 
 #[tokio::test]
@@ -291,12 +292,8 @@ async fn a_raised_guest_sends_in_that_channel_only() {
     let raised = f.channel(&[]).await;
     let other = f.channel(&[]).await;
     let guest = f.guest().await;
-    let guest_key = guest.public_key();
-    let may_upload = || super::guests::may_upload(&f.state, &f.tenant, &guest_key);
-    assert!(!may_upload().await.expect("uploads"));
     f.join(raised, &guest).await.expect("join");
     f.put(raised, &guest, Some("member")).await.expect("raise");
-    assert!(may_upload().await.expect("uploads"));
 
     let message = |channel: Uuid| {
         sign(
@@ -511,6 +508,61 @@ async fn channel_roles_follow_a_change_of_community_role() {
         assert_eq!(f.role(channel, &person).await.as_deref(), Some("guest"));
     }
     assert!(f.send(&person, KIND_STREAM_MESSAGE, h).await.is_err());
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn whoever_is_in_a_direct_message_writes_there() {
+    let f = Fixture::new("guest-dm").await;
+    let person = f.guest().await;
+    let dm = f.direct_message(&person).await;
+    let h = || vec![strs(&["h", &dm.to_string()])];
+    for role in [None, Some("member"), Some("guest")] {
+        if role.is_some() {
+            f.command(RELAY_ADMIN_CHANGE_ROLE, &person, role)
+                .await
+                .expect("change the community role");
+        }
+        assert_eq!(f.role(dm, &person).await.as_deref(), Some("member"));
+        f.send(&person, KIND_STREAM_MESSAGE, h())
+            .await
+            .unwrap_or_else(|error| panic!("as {role:?}: {error:?}"));
+    }
+    f.send(&person, KIND_DM_HIDE, h())
+        .await
+        .expect("out of their list");
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_new_guest_leaves_no_channel_without_an_owner() {
+    let f = Fixture::new("guest-owner").await;
+    let person = Keys::generate();
+    f.command(RELAY_ADMIN_ADD_MEMBER, &person, None)
+        .await
+        .expect("add a member");
+    let private: &[&[&str]] = &[&["visibility", "private"]];
+    let solo: &[&[&str]] = &[&["visibility", "private"], &["t", "buzz.solo"]];
+    let alone = create_channel(&f.state, &f.tenant, &person, private).await;
+    let own_solo = create_channel(&f.state, &f.tenant, &person, solo).await;
+    let shared = f.channel(private).await;
+    f.put(shared, &person, None).await.expect("add");
+    f.put(shared, &person, Some("owner"))
+        .await
+        .expect("a second owner");
+
+    f.command(RELAY_ADMIN_CHANGE_ROLE, &person, Some("guest"))
+        .await
+        .expect("make a guest");
+    assert_eq!(f.role(alone, &person).await.as_deref(), Some("owner"));
+    assert_eq!(f.role(shared, &person).await.as_deref(), Some("guest"));
+    assert_eq!(f.role(own_solo, &person).await.as_deref(), Some("guest"));
+
+    f.command(RELAY_ADMIN_CHANGE_ROLE, &person, Some("member"))
+        .await
+        .expect("make a member");
+    assert_eq!(f.role(own_solo, &person).await.as_deref(), Some("owner"));
+    assert_eq!(f.role(shared, &person).await.as_deref(), Some("guest"));
 }
 
 #[tokio::test]

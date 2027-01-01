@@ -437,21 +437,6 @@ pub(crate) async fn upload_blob(
         return membership_denial(e, strictness).into_response();
     }
 
-    // LOCAL DIVERGENCE (sumit-m/buzz): a guest uploads only to post it in a
-    // channel where they were raised.
-    match crate::handlers::guests::may_upload(&state, &ctx.tenant, &auth_event.pubkey).await {
-        Ok(true) => {}
-        Ok(false) => {
-            slot.finish(AuthResult::Denied(crate::access::AuthReason::Restricted));
-            return crate::api::api_error(
-                StatusCode::FORBIDDEN,
-                crate::handlers::guests::READ_ONLY,
-            )
-            .into_response();
-        }
-        Err(e) => return crate::api::internal_error(&e.to_string()).into_response(),
-    }
-
     // Post-admission: rate limit and concurrency permit.
     if upload_rate_limited(&state, ctx.tenant.community(), &auth_event.pubkey) {
         metrics::counter!("buzz_media_upload_rejections_total", "reason" => "rate_limit")

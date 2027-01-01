@@ -4,11 +4,11 @@
 use std::sync::Arc;
 
 use buzz_core::kind::{
-    KIND_DELETION, KIND_DM_HIDE, KIND_DM_OPEN, KIND_GIT_PULL_REQUEST, KIND_NIP29_CREATE_GROUP,
-    KIND_NIP29_JOIN_REQUEST, KIND_NIP29_LEAVE_REQUEST, KIND_NIP29_PUT_USER,
-    KIND_NIP43_LEAVE_REQUEST, KIND_PRESENCE_UPDATE, KIND_PROFILE, KIND_REACTION, KIND_READ_STATE,
-    KIND_STREAM_MESSAGE, KIND_WORKFLOW_DEF, RELAY_ADMIN_ADD_MEMBER, RELAY_ADMIN_CHANGE_ROLE,
-    RELAY_ADMIN_REMOVE_MEMBER,
+    KIND_DELETION, KIND_DM_ADD_MEMBER, KIND_DM_HIDE, KIND_DM_OPEN, KIND_GIT_PULL_REQUEST,
+    KIND_GIT_STATUS_CLOSED, KIND_NIP29_CREATE_GROUP, KIND_NIP29_JOIN_REQUEST,
+    KIND_NIP29_LEAVE_REQUEST, KIND_NIP29_PUT_USER, KIND_NIP43_LEAVE_REQUEST, KIND_PRESENCE_UPDATE,
+    KIND_PROFILE, KIND_REACTION, KIND_READ_STATE, KIND_STREAM_MESSAGE, KIND_TEXT_NOTE,
+    KIND_WORKFLOW_DEF, RELAY_ADMIN_ADD_MEMBER, RELAY_ADMIN_CHANGE_ROLE, RELAY_ADMIN_REMOVE_MEMBER,
 };
 use buzz_core::TenantContext;
 use buzz_db::Scope;
@@ -360,10 +360,8 @@ async fn reviews_follow_the_role_in_the_repositorys_channel() {
     .execute(f.state.db.pool())
     .await
     .expect("a repository of the channel");
-    let review = |who: &Keys| {
-        let repo = strs(&["a", &format!("30617:{owner}:site")]);
-        sign(who, KIND_GIT_PULL_REQUEST, vec![repo])
-    };
+    let repo = strs(&["a", &format!("30617:{owner}:site")]);
+    let review = |who: &Keys| sign(who, KIND_GIT_PULL_REQUEST, vec![repo.clone()]);
     for (who, role, may) in [
         (&guest, "guest", false),
         (&guest, "member", true),
@@ -379,6 +377,33 @@ async fn reviews_follow_the_role_in_the_repositorys_channel() {
         )
         .await;
         assert_eq!(verdict.is_ok(), may, "{role}: {verdict:?}");
+    }
+
+    let filed = review(&member);
+    f.state
+        .db
+        .insert_event(Scope::Home(f.tenant.community()), &filed)
+        .await
+        .expect("a review to answer");
+    let outsider = Keys::generate();
+    seed(&f.state, &f.tenant, &outsider, "member").await;
+    let theirs = strs(&["a", &format!("30617:{}:mine", outsider.public_key())]);
+    let answer = strs(&["e", &filed.id.to_hex(), "", "root"]);
+    for (kind, tags) in [
+        (KIND_GIT_PULL_REQUEST, vec![repo.clone()]),
+        (KIND_GIT_STATUS_CLOSED, vec![answer.clone()]),
+        (KIND_TEXT_NOTE, vec![theirs, answer]),
+    ] {
+        for (who, may) in [(&outsider, false), (&member, true)] {
+            let verdict = super::guests::enforce_guest_writes(
+                &f.state,
+                &f.tenant,
+                &sign(who, kind, tags.clone()),
+                &who.public_key(),
+            )
+            .await;
+            assert_eq!(verdict.is_ok(), may, "{kind}: {verdict:?}");
+        }
     }
 }
 
@@ -528,6 +553,13 @@ async fn whoever_is_in_a_direct_message_writes_there() {
             .await
             .unwrap_or_else(|error| panic!("as {role:?}: {error:?}"));
     }
+    let another = Keys::generate();
+    seed(&f.state, &f.tenant, &another, "member").await;
+    let add = vec![
+        strs(&["h", &dm.to_string()]),
+        strs(&["p", &another.public_key().to_hex()]),
+    ];
+    assert!(f.send(&person, KIND_DM_ADD_MEMBER, add).await.is_err());
     f.send(&person, KIND_DM_HIDE, h())
         .await
         .expect("out of their list");

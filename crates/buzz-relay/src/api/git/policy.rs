@@ -84,7 +84,9 @@ pub struct HookRefUpdate {
     /// Full ref name (e.g., "refs/heads/main").
     pub ref_name: String,
     /// Result of `git merge-base --is-ancestor old new`.
-    /// For creates/deletes this is false (ignored by classifier).
+    /// For creates this is false (ignored by classifier).
+    /// LOCAL DIVERGENCE (sumit-m/buzz): for deletes, whether all of the ref's
+    /// changes are in the default branch.
     pub is_ancestor: bool,
 }
 

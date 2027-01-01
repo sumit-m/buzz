@@ -396,11 +396,12 @@ pub async fn authorize(
             if first != second {
                 crate::git_land::hold_channel(tx, second).await?;
             }
-            let mut allowed = repo_admin(tx, repo, actor, current, true, open).await?;
-            if let Some(next) = next {
-                allowed &= repo_admin(tx, repo, actor, next, false, open).await?;
+            // LOCAL DIVERGENCE (sumit-m/buzz): who moves a repository is ours
+            // to say (`repo_homes`); upstream wants an admin of both channels.
+            match next {
+                Some(next) => crate::repo_homes::may_move(tx, repo, actor, next, open).await?,
+                None => repo_admin(tx, repo, actor, current, true, open).await?,
             }
-            allowed
         }
     };
     if allowed {
@@ -629,22 +630,15 @@ impl Db {
         let community = tx.community();
         // Only a command that needs delegated authority depends on when the
         // grants lapse. A member's own admin role survives an expired grant.
-        // Rebinding needs authority in both the old and the new channel.
+        // LOCAL DIVERGENCE (sumit-m/buzz): a move relies on no grant.
         let mut needs_grant = false;
-        if matches!(command.document, DocumentId::Rules(_) | DocumentId::Bind(_)) {
+        if matches!(command.document, DocumentId::Rules(_)) {
             let current = channel.ok_or_else(denied)?;
             needs_grant = !admin(
                 channel_role(tx, current, event.pubkey.as_bytes())
                     .await?
                     .as_deref(),
             );
-            if let Body::Bind { channel: next } = command.body.body {
-                needs_grant |= !admin(
-                    channel_role(tx, next, event.pubkey.as_bytes())
-                        .await?
-                        .as_deref(),
-                );
-            }
         }
         let valid_until = match (needs_grant, command.document.repo()) {
             (true, Some(repo)) => {

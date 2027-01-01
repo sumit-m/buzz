@@ -91,7 +91,9 @@ async fn document(
 }
 
 /// Move a repository's binding: a governed bind, over the current head.
-/// The relay requires an admin of both the bound channel and `channel`.
+/// The relay lets the repository's creator and the community's owner, admins
+/// and maintainers, who take part in both the bound channel and `channel`
+/// (LOCAL DIVERGENCE).
 /// Returns the relay's write response.
 pub async fn bind(repo: &str, channel: &str, client: &BuzzClient) -> Result<String, CliError> {
     let id: DocumentId = format!("bind:{repo}").parse().map_err(CliError::Usage)?;

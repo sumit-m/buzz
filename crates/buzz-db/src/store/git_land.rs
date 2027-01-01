@@ -302,7 +302,8 @@ pub async fn bind_channel(
 }
 
 /// Move the pin to `channel`: a governed bind, whose command holds the
-/// repository's exclusive fence and has checked an admin of both channels.
+/// repository's exclusive fence and has checked who may move it
+/// ([`crate::repo_homes`], LOCAL DIVERGENCE).
 /// Nothing else moves a pin.
 pub async fn rebind(tx: &mut CommunityTx, repo: &RepoCoordinate, channel: Uuid) -> Result<()> {
     let community = tx.community();

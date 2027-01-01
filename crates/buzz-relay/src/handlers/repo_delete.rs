@@ -13,11 +13,11 @@
 //!
 //! ## Authorization is already done
 //!
-//! `validate_standard_deletion_event` runs pre-store and requires the kind:5
-//! signer to be the pubkey inside the coordinate, or that pubkey's registered
-//! NIP-OA owner. An unauthorized tombstone is rejected at ingest and never
-//! reaches any side-effect handler. Do not add a second check here — a
-//! duplicate that drifts from the original is worse than none.
+//! `validate_standard_deletion_event` runs pre-store and asks
+//! [`buzz_db::repo_homes`] whether the kind:5 signer may delete the repository.
+//! An unauthorized tombstone is rejected at ingest and never reaches any
+//! side-effect handler. Do not add a second check here — a duplicate that
+//! drifts from the original is worse than none.
 //!
 //! ## Ordering
 //!

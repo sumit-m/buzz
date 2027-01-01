@@ -687,17 +687,8 @@ async fn announcer_rebinds() {
         .unwrap();
     assert_eq!(pin(&state, &tenant, &repo).await, Some(next));
     assert_ne!(bound, next);
-    // Demoted to member everywhere: announcing the repo is not authority.
-    demote(&state, &tenant, &keys).await;
-    let back = command(
-        &tenant,
-        &keys,
-        &format!("bind:{}", subject.repo),
-        &serde_json::json!({"version":1,"body":{"type":"bind","channel":bound}}).to_string(),
-    );
-    let refused = ingest_event(&state, &tenant, back, auth(&keys)).await;
-    assert!(refused.is_err(), "a member cannot rebind");
-    assert_eq!(pin(&state, &tenant, &repo).await, Some(next));
+    // LOCAL DIVERGENCE (sumit-m/buzz): who else moves it, and with what role,
+    // is in `repo_homes_postgres_tests`.
 }
 
 #[tokio::test]

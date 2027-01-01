@@ -18,29 +18,40 @@ pub(super) fn requested(filters: &[Value]) -> bool {
         .any(|f| f.get("membership_snapshot").is_some() || f.get("membership_public").is_some())
 }
 
-fn types(
+/// LOCAL DIVERGENCE (sumit-m/buzz): `folders` asks for what the server of the
+/// Folders goes by besides the viewer's channels.
+struct Asked {
+    types: Vec<String>,
+    folders: bool,
+}
+
+fn asked(
     filters: &[Value],
     viewer: &nostr::PublicKey,
     public: bool,
-) -> Result<Vec<String>, &'static str> {
+) -> Result<Asked, &'static str> {
     let types: Vec<String> = filters
         .first()
         .and_then(|f| f.get("#t"))
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .filter(|types: &Vec<String>| valid_types(types) && (!public || valid_public_types(types)))
         .ok_or("compact membership requires a sorted unique nonempty supported type set")?;
-    let expected = json!({
+    let mut expected = json!({
         "kinds": [if public { KIND_MEMBERSHIP_PUBLIC } else { KIND_MEMBERSHIP_SNAPSHOT }],
         "#p": [viewer.to_hex()],
         "#t": types,
         (if public { "membership_public" } else { "membership_snapshot" }): 1,
     });
+    let folders = !public && filters.first().is_some_and(|f| f.get("folders").is_some());
+    if folders {
+        expected["folders"] = json!(1);
+    }
     if filters != [expected] {
         return Err(
             "compact membership requires one exact version-1 filter for its mode and subject",
         );
     }
-    Ok(types)
+    Ok(Asked { types, folders })
 }
 
 #[derive(Serialize)]
@@ -57,6 +68,15 @@ struct Content<'a> {
     /// LOCAL DIVERGENCE (sumit-m/buzz): whether the viewer may create
     /// channels and the like, for the server of the Folders.
     may_create: bool,
+    #[serde(flatten)]
+    folders: Option<FolderStanding>,
+}
+
+/// LOCAL DIVERGENCE (sumit-m/buzz): see [`Asked`].
+#[derive(Serialize)]
+struct FolderStanding {
+    maintains: bool,
+    gone_channels: Vec<uuid::Uuid>,
 }
 
 pub(super) async fn query(
@@ -135,7 +155,7 @@ pub(super) async fn query(
     } else {
         *viewer
     };
-    let types = types(filters, &subject, public)
+    let Asked { types, folders } = asked(filters, &subject, public)
         .map_err(|reason| api_error(StatusCode::BAD_REQUEST, reason))?;
     let snapshot = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         if public {
@@ -180,6 +200,26 @@ pub(super) async fn query(
                     &format!("{mode} unavailable"),
                 )
             })?;
+    let folders = match folders {
+        true => Some(
+            state
+                .db
+                .folder_standing(Scope::User(tenant.community(), *viewer))
+                .await
+                .map(|standing| FolderStanding {
+                    maintains: standing.maintains,
+                    gone_channels: standing.gone,
+                })
+                .map_err(|error| {
+                    tracing::error!(%error, "what the Folders go by was not read");
+                    api_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        &format!("{mode} unavailable"),
+                    )
+                })?,
+        ),
+        false => None,
+    };
     let started = std::time::Instant::now();
     let content = Content {
         version: 1,
@@ -192,6 +232,7 @@ pub(super) async fn query(
         snapshot_id: &snapshot.snapshot_id,
         channels: &snapshot.channels,
         may_create,
+        folders,
     };
     let serialized = if public {
         serde_json::to_string(&json!({

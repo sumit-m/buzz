@@ -402,7 +402,10 @@ fn assemble(
             // construction.
             current: ids.oid(&u.old_oid),
             new: ids.oid(&u.new_oid),
-            fast_forward: u.kind == UpdateKind::FastForward,
+            fast_forward: matches!(
+                u.kind,
+                UpdateKind::FastForward | UpdateKind::DeleteMerged
+            ),
             // Stricter than the truth: any new tip may bring commits, so
             // the pusher never approves its own push.
             brings: u.new_oid != ZERO_OID,

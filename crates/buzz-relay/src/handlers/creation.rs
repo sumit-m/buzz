@@ -5,18 +5,22 @@
 //! maintainers ([`ChannelCreationPolicy`]). Agents never do: they work inside
 //! what people made. Solo chats, direct messages, huddles' rooms and apps'
 //! own private storage are nobody's channel and stay open to all, until an
-//! edit would turn one into a channel.
+//! edit would turn one into a channel. A repository goes only in a channel
+//! its creator takes part in.
 
 use buzz_core::community::ChannelCreationPolicy;
+use buzz_core::governance::RepoCoordinate;
 use buzz_core::kind::{
     event_kind_u32, KIND_GIT_REPO_ANNOUNCEMENT, KIND_NIP29_CREATE_GROUP, KIND_NIP29_EDIT_METADATA,
 };
 use buzz_core::TenantContext;
 use buzz_db::creation::is_channel;
+use buzz_db::repo_homes::AtRepo;
 use buzz_db::Scope;
 use nostr::{Event, PublicKey, TagKind};
 
 use super::ingest::IngestError;
+use crate::api::git::binding::{resolve_repo_binding, RepoBinding};
 use crate::state::AppState;
 
 const PEOPLE_WITH_A_ROLE: &str =
@@ -25,6 +29,7 @@ const PEOPLE_WITH_A_ROLE: &str =
 pub(crate) const NOT_AGENTS: &str =
     "restricted: agents can't create channels, groups or repositories; ask \
      one of the community's owners, admins or maintainers";
+const NOT_THAT_CHANNEL: &str = "restricted: you cannot add repositories to that channel";
 
 /// What the community has set, else what the relay is set to.
 pub(crate) async fn policy(
@@ -65,9 +70,51 @@ async fn refusal(
     })
 }
 
-/// Refuse an event that would create something its sender may not create.
-/// Fails closed on a database error.
+/// Refuse an event that would create something its sender may not create, or
+/// put a repository in a channel they don't take part in. Fails closed on a
+/// database error.
 pub(crate) async fn enforce(
+    state: &AppState,
+    tenant: &TenantContext,
+    event: &Event,
+) -> Result<(), IngestError> {
+    enforce_created(state, tenant, event).await?;
+    if may_put_repository(state, tenant, event)
+        .await
+        .map_err(unknown)?
+    {
+        Ok(())
+    } else {
+        Err(IngestError::AuthFailed(NOT_THAT_CHANNEL.into()))
+    }
+}
+
+/// Whether the sender may have the repository they announce in the channel it
+/// names. Once it has one, only a move gives it another
+/// ([`buzz_db::repo_homes`]).
+async fn may_put_repository(
+    state: &AppState,
+    tenant: &TenantContext,
+    event: &Event,
+) -> buzz_db::Result<bool> {
+    if event_kind_u32(event) != KIND_GIT_REPO_ANNOUNCEMENT {
+        return Ok(true);
+    }
+    let RepoBinding::Bound(channel) = resolve_repo_binding(event) else {
+        return Ok(true);
+    };
+    let repo = RepoCoordinate {
+        owner: event.pubkey.to_hex(),
+        name: buzz_db::event::extract_d_tag(event).unwrap_or_default(),
+    };
+    let sender = Scope::User(tenant.community(), event.pubkey);
+    if state.db.at_repo(sender.clone(), &repo).await? != AtRepo::NoChannel {
+        return Ok(true);
+    }
+    state.db.may_add_repo(sender, channel).await
+}
+
+async fn enforce_created(
     state: &AppState,
     tenant: &TenantContext,
     event: &Event,

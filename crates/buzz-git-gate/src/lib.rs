@@ -109,6 +109,8 @@ pub struct Cmd {
     pub current: u64,
     pub new: u64,
     /// `old` is an ancestor of `new`.
+    /// LOCAL DIVERGENCE (sumit-m/buzz): of a delete, whether every change of
+    /// `old` is in the default branch, so that nothing is lost.
     pub fast_forward: bool,
     /// The change brings commits to the ref: some commit reachable from
     /// `new` is not reachable from `old`, whether or not the repo has shown
@@ -240,8 +242,9 @@ pub open spec fn is_delete(c: Cmd) -> bool { c.old != NO_COMMIT && c.new == NO_C
 pub open spec fn is_nonff(c: Cmd) -> bool { !is_create(c) && !is_delete(c) && !c.fast_forward }
 
 /// Without rules: members create refs and fast-forward branches.
+/// LOCAL DIVERGENCE (sumit-m/buzz): and delete the branches that are merged.
 pub open spec fn baseline(c: Cmd) -> Role {
-    if is_create(c) || (!is_delete(c) && c.fast_forward && c.is_branch) { Role::Member } else { Role::Admin }
+    if is_create(c) || (c.fast_forward && c.is_branch) { Role::Member } else { Role::Admin }
 }
 
 pub open spec fn satisfied(i: Input, c: Cmd, x: Rule) -> bool {
@@ -566,7 +569,7 @@ pub fn ref_ok(i: &Input, c: &Cmd) -> (out: bool)
     requires i.approvals.len() < u64::MAX,
     ensures out == ref_change_ok(*i, *c),
 {
-    let need = if c.old == NO_COMMIT || (c.new != NO_COMMIT && c.fast_forward && c.is_branch) {
+    let need = if c.old == NO_COMMIT || (c.fast_forward && c.is_branch) {
         Role::Member
     } else {
         Role::Admin

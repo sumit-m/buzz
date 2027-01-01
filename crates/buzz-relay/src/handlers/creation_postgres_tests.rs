@@ -6,12 +6,12 @@ use std::sync::Arc;
 use buzz_core::community::{ChannelCreationPolicy, CommunityGrant};
 use buzz_core::kind::{
     KIND_GIT_REPO_ANNOUNCEMENT, KIND_NIP29_CREATE_GROUP, KIND_NIP29_EDIT_METADATA,
-    KIND_NIP29_PUT_USER, RELAY_ADMIN_SET_COMMUNITY_SETTINGS,
+    KIND_NIP29_PUT_USER, KIND_NIP29_REMOVE_USER, RELAY_ADMIN_SET_COMMUNITY_SETTINGS,
 };
 use buzz_core::TenantContext;
 use buzz_db::relay_members::GrantResult;
 use buzz_db::Scope;
-use nostr::Keys;
+use nostr::{Event, Keys};
 use uuid::Uuid;
 
 use super::community_grants_postgres_tests::{seed, sign, strs};
@@ -20,17 +20,17 @@ use super::group_state_postgres_tests::{community, http_auth, state};
 use super::ingest::{ingest_event, IngestAuth, IngestError};
 use crate::state::AppState;
 
-struct Fixture {
-    state: Arc<AppState>,
-    tenant: TenantContext,
-    owner: Keys,
-    maintainer: Keys,
-    member: Keys,
-    agent: Keys,
+pub(super) struct Fixture {
+    pub(super) state: Arc<AppState>,
+    pub(super) tenant: TenantContext,
+    pub(super) owner: Keys,
+    pub(super) maintainer: Keys,
+    pub(super) member: Keys,
+    pub(super) agent: Keys,
 }
 
 impl Fixture {
-    async fn new(label: &str) -> Self {
+    pub(super) async fn new(label: &str) -> Self {
         let state = state().await;
         let tenant = community(&state, label).await;
         let [owner, maintainer, member, agent] = std::array::from_fn(|_| Keys::generate());
@@ -83,14 +83,22 @@ impl Fixture {
         f
     }
 
-    async fn set(&self, value: &str, who: &Keys) -> Result<(), IngestError> {
+    pub(super) async fn set(&self, value: &str, who: &Keys) -> Result<(), IngestError> {
         let tags = vec![strs(&["channel_creation", value])];
         self.send(who, RELAY_ADMIN_SET_COMMUNITY_SETTINGS, tags)
             .await
     }
 
-    async fn send(&self, who: &Keys, kind: u32, tags: Vec<Vec<String>>) -> Result<(), IngestError> {
-        let event = sign(who, kind, tags);
+    pub(super) async fn send(
+        &self,
+        who: &Keys,
+        kind: u32,
+        tags: Vec<Vec<String>>,
+    ) -> Result<(), IngestError> {
+        self.send_signed(who, sign(who, kind, tags)).await
+    }
+
+    pub(super) async fn send_signed(&self, who: &Keys, event: Event) -> Result<(), IngestError> {
         let mut auth = http_auth(who);
         if let IngestAuth::Http { scopes, .. } = &mut auth {
             scopes.extend([buzz_auth::Scope::ReposWrite, buzz_auth::Scope::AdminUsers]);
@@ -103,7 +111,7 @@ impl Fixture {
         }
     }
 
-    async fn create(&self, who: &Keys, extra: &[&[&str]]) -> Result<Uuid, IngestError> {
+    pub(super) async fn create(&self, who: &Keys, extra: &[&[&str]]) -> Result<Uuid, IngestError> {
         let id = Uuid::new_v4();
         let mut tags = vec![
             strs(&["h", &id.to_string()]),
@@ -114,14 +122,50 @@ impl Fixture {
         Ok(id)
     }
 
-    async fn edit(&self, who: &Keys, channel: Uuid, tag: &[&str]) -> Result<(), IngestError> {
+    pub(super) async fn edit(
+        &self,
+        who: &Keys,
+        channel: Uuid,
+        tag: &[&str],
+    ) -> Result<(), IngestError> {
         let tags = vec![strs(&["h", &channel.to_string()]), strs(tag)];
         self.send(who, KIND_NIP29_EDIT_METADATA, tags).await
     }
 
-    async fn announce(&self, who: &Keys, name: &str) -> Result<(), IngestError> {
+    pub(super) async fn announce(&self, who: &Keys, name: &str) -> Result<(), IngestError> {
         let tags = vec![strs(&["d", name]), strs(&["name", name])];
         self.send(who, KIND_GIT_REPO_ANNOUNCEMENT, tags).await
+    }
+
+    pub(super) async fn announce_in(
+        &self,
+        who: &Keys,
+        name: &str,
+        channel: Uuid,
+    ) -> Result<(), IngestError> {
+        let channel = strs(&["buzz-channel", &channel.to_string()]);
+        let tags = vec![strs(&["d", name]), strs(&["name", name]), channel];
+        self.send(who, KIND_GIT_REPO_ANNOUNCEMENT, tags).await
+    }
+
+    /// Gives `who` the channel role, or takes them out for `None`.
+    pub(super) async fn put(&self, channel: Uuid, who: &Keys, role: Option<&str>) {
+        let mut tags = vec![
+            strs(&["h", &channel.to_string()]),
+            strs(&["p", &who.public_key().to_hex()]),
+            // Or doing it again within a second would be the same event.
+            strs(&["nonce", &Uuid::new_v4().to_string()]),
+        ];
+        let kind = match role {
+            Some(role) => {
+                tags.push(strs(&["role", role]));
+                KIND_NIP29_PUT_USER
+            }
+            None => KIND_NIP29_REMOVE_USER,
+        };
+        self.send(&self.owner, kind, tags)
+            .await
+            .unwrap_or_else(|error| panic!("as {role:?}: {error:?}"));
     }
 }
 
@@ -141,7 +185,7 @@ async fn an_agent_is_a_channels_admin_at_most() {
     }
 }
 
-fn is_refused<T>(result: Result<T, IngestError>) -> bool {
+pub(super) fn is_refused<T>(result: Result<T, IngestError>) -> bool {
     matches!(result, Err(IngestError::AuthFailed(reason)) if reason.starts_with("restricted:"))
 }
 
@@ -172,6 +216,32 @@ async fn channels_groups_and_repositories_are_made_by_people_with_a_role() {
     for who in [&f.member, &f.agent] {
         assert!(is_refused(f.announce(who, "tools").await));
     }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_repository_goes_only_where_its_creator_takes_part() {
+    let f = Fixture::new("repo-channel").await;
+    let channel = f
+        .create(&f.owner, &[&["visibility", "private"]])
+        .await
+        .expect("a channel");
+    for role in [None, Some("guest")] {
+        if role.is_some() {
+            f.put(channel, &f.maintainer, role).await;
+        }
+        let made = f.announce_in(&f.maintainer, "site", channel).await;
+        assert!(is_refused(made), "as {role:?}");
+    }
+    f.announce(&f.maintainer, "site")
+        .await
+        .expect("one without a channel");
+    let put = f.announce_in(&f.maintainer, "site", channel).await;
+    assert!(is_refused(put), "nor is it put there later");
+    f.put(channel, &f.maintainer, Some("member")).await;
+    f.announce_in(&f.maintainer, "site", channel)
+        .await
+        .expect("as a member");
 }
 
 #[tokio::test]

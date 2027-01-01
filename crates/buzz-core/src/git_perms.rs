@@ -226,19 +226,28 @@ pub enum UpdateKind {
     NonFastForward,
     /// Ref deleted (new_oid is zero).
     Delete,
+    /// LOCAL DIVERGENCE (sumit-m/buzz): ref deleted whose changes are all in
+    /// the default branch, so that nothing is lost.
+    DeleteMerged,
 }
 
 impl UpdateKind {
     /// Classify a ref update from old/new OIDs.
     ///
     /// `is_ancestor` should be the result of `git merge-base --is-ancestor old new`.
-    /// For creates/deletes, the value is ignored.
+    /// For creates, the value is ignored.
+    /// LOCAL DIVERGENCE (sumit-m/buzz): of a delete it says whether all of the
+    /// ref's changes are in the default branch.
     pub fn classify(old_oid: &str, new_oid: &str, is_ancestor: bool) -> Self {
         const ZERO_OID: &str = "0000000000000000000000000000000000000000";
         if old_oid == ZERO_OID {
             Self::Create
         } else if new_oid == ZERO_OID {
-            Self::Delete
+            if is_ancestor {
+                Self::DeleteMerged
+            } else {
+                Self::Delete
+            }
         } else if is_ancestor {
             Self::FastForward
         } else {
@@ -451,6 +460,8 @@ pub fn default_min_role(ref_name: &str, kind: UpdateKind) -> MemberRole {
         }
         UpdateKind::NonFastForward => MemberRole::Admin,
         UpdateKind::Delete => MemberRole::Admin,
+        UpdateKind::DeleteMerged if is_branch => MemberRole::Member,
+        UpdateKind::DeleteMerged => MemberRole::Admin,
     }
 }
 
@@ -594,7 +605,7 @@ pub fn evaluate_ref_update(
     }
 
     // Check no-delete.
-    if effective.no_delete && update.kind == UpdateKind::Delete {
+    if effective.no_delete && matches!(update.kind, UpdateKind::Delete | UpdateKind::DeleteMerged) {
         return Err(Denial {
             ref_name: update.ref_name.clone(),
             reason: "ref deletion denied: no-delete is set".to_string(),
@@ -882,6 +893,23 @@ mod tests {
             new_oid: "0".repeat(40),
         };
         assert!(evaluate_ref_update(&update, MemberRole::Admin, &rules).is_err());
+    }
+
+    #[test]
+    fn a_member_deletes_what_is_merged_where_deleting_is_allowed() {
+        let deleted = |name: &str, merged| RefUpdate {
+            ref_name: name.to_string(),
+            kind: UpdateKind::classify(&"a".repeat(40), &"0".repeat(40), merged),
+            old_oid: "a".repeat(40),
+            new_oid: "0".repeat(40),
+        };
+        let allowed =
+            |update, rules: &[_]| evaluate_ref_update(&update, MemberRole::Member, rules).is_ok();
+        assert!(allowed(deleted("refs/heads/fix", true), &[]));
+        assert!(!allowed(deleted("refs/heads/fix", false), &[]));
+        assert!(!allowed(deleted("refs/tags/v1", true), &[]));
+        let kept = [parse_protection_tag(&["refs/heads/**", "no-delete"]).unwrap()];
+        assert!(!allowed(deleted("refs/heads/fix", true), &kept));
     }
 
     #[test]

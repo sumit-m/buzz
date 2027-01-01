@@ -10,6 +10,8 @@ mod git_receipts;
 mod governance;
 mod membership_snapshot;
 mod read_state_snapshot;
+// LOCAL DIVERGENCE (sumit-m/buzz): where moved and orphaned repositories are.
+mod repo_homes;
 pub(crate) mod search_slots;
 mod staff_role;
 
@@ -1980,6 +1982,11 @@ async fn query_member_events(
     if governance::requested(&raw_filters) {
         caller.read_artifact(&raw_filters);
         return governance::query(state, tenant, &pubkey, &raw_filters).await;
+    }
+    // LOCAL DIVERGENCE (sumit-m/buzz).
+    if repo_homes::requested(&raw_filters) {
+        caller.read_artifact(&raw_filters);
+        return repo_homes::query(state, tenant, &pubkey, &raw_filters).await;
     }
     if membership_snapshot::requested(&raw_filters) {
         caller.read_artifact(&raw_filters);

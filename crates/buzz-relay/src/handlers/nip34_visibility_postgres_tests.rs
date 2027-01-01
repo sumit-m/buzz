@@ -342,16 +342,13 @@ async fn nip34_visibility_follows_current_binding() {
         .await
         .unwrap();
     let private_issue = signed(&outsider, 1621, "seamtoken", &[&["a", &coord]], at + 1);
-    let private_ack = ingest_event(&state, &tenant, private_issue, http_auth(&outsider))
-        .await
-        .unwrap();
+    // LOCAL DIVERGENCE (sumit-m/buzz): only people in its channel file there
+    // (`guests`); upstream takes it and tells the sender nothing.
+    let refused = ingest_event(&state, &tenant, private_issue, http_auth(&outsider)).await;
+    assert!(refused.is_err(), "not in the repository's channel");
     assert_eq!(
-        (private_ack.accepted, &private_ack.message),
+        (foreign_ack.accepted, &foreign_ack.message),
         (early_ack.accepted, &early_ack.message)
-    );
-    assert_eq!(
-        (private_ack.accepted, &private_ack.message),
-        (foreign_ack.accepted, &foreign_ack.message)
     );
     assert_eq!(
         req_event_ids(&state, &tenant, &outsider, json!({"ids": [foreign_id]})).await,

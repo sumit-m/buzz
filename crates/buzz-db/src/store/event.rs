@@ -11,8 +11,8 @@ use uuid::Uuid;
 
 use buzz_core::kind::{
     event_kind_i32, is_ephemeral, is_parameterized_replaceable, AUTHOR_ONLY_KINDS, KIND_AUTH,
-    KIND_CANVAS, KIND_DELETION, KIND_EVENT_REMINDER, KIND_HUDDLE_STARTED,
-    KIND_MEMBER_ADDED_NOTIFICATION, SHARED_GATED_KINDS,
+    KIND_CANVAS, KIND_DELETION, KIND_EVENT_REMINDER, KIND_GIT_REPO_ANNOUNCEMENT,
+    KIND_HUDDLE_STARTED, KIND_MEMBER_ADDED_NOTIFICATION, SHARED_GATED_KINDS,
 };
 use buzz_core::{CommunityId, StoredEvent};
 use buzz_datastore_tracing::datastore_span;
@@ -924,7 +924,7 @@ fn push_event_filters(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q
 
     if let Some((ref name, ref value)) = q.custom_tag {
         qb.push(" AND ");
-        push_exact_tag_match(qb, col_prefix, name, std::slice::from_ref(value));
+        push_custom_tag_match(qb, col_prefix, q, name, value);
     }
 
     push_tag_value_filters(qb, col_prefix, &q.tag_values);
@@ -1403,6 +1403,32 @@ fn push_exact_tag_match(
         .push(" AND tag->>1 = ANY(")
         .push_bind(values.to_vec())
         .push(")))");
+}
+
+/// LOCAL DIVERGENCE (sumit-m/buzz): a repository's announcement keeps naming
+/// the channel it was announced in when someone other than its creator moves
+/// it, so the channel it is in decides ([`crate::repo_homes`]).
+// scope-lint: manual: a predicate on the caller's rows
+fn push_custom_tag_match(
+    qb: &mut QueryBuilder<sqlx::Postgres>,
+    col_prefix: &str,
+    q: &EventQuery,
+    name: &str,
+    value: &String,
+) {
+    let repositories = name == "buzz-channel"
+        && q.kinds
+            .as_ref()
+            .is_none_or(|kinds| kinds.contains(&(KIND_GIT_REPO_ANNOUNCEMENT as i32)));
+    if repositories {
+        qb.push("COALESCE(");
+        crate::repo_homes::push_is_home(qb, col_prefix, value);
+        qb.push(", ");
+    }
+    push_exact_tag_match(qb, col_prefix, name, std::slice::from_ref(value));
+    if repositories {
+        qb.push(")");
+    }
 }
 
 /// Whether `q` must run as an unnamed statement, so Postgres plans it with the
@@ -1936,7 +1962,7 @@ pub(super) fn count_events_sql(q: &EventQuery, probe_git: bool) -> QueryBuilder<
 
     if let Some((ref name, ref value)) = q.custom_tag {
         qb.push(" AND ");
-        push_exact_tag_match(&mut qb, col_prefix, name, std::slice::from_ref(value));
+        push_custom_tag_match(&mut qb, col_prefix, q, name, value);
     }
 
     push_tag_value_filters(&mut qb, col_prefix, &q.tag_values);

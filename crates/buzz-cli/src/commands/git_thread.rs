@@ -24,6 +24,10 @@
 //! `desktop/src/features/projects/projectIssues.mjs`), and this mirrors that
 //! rule exactly.
 //!
+//! A status counts from everyone: the relay takes one only from who takes part
+//! in the repository's channel, and whoever does may finish a review or a task
+//! (buzz-relay `handlers/guests.rs`).
+//!
 //! It *marks* rather than filters. Dropping untrusted events would hide that
 //! someone tried, which is worth seeing; an agent should act on `trusted` ones
 //! and be able to report the rest.
@@ -131,17 +135,11 @@ fn created_at(event: &Value) -> i64 {
     event.get("created_at").and_then(Value::as_i64).unwrap_or(0)
 }
 
-/// The current status: the newest **trusted** status event naming this root.
-///
-/// Untrusted status events are ignored entirely rather than marked, because
-/// this is a single answer rather than a list — surfacing an untrusted one here
-/// would let any relay user flip what an agent believes about its own work.
-/// They remain visible in `events`.
-fn latest_status(root: &Value, root_id: &str, statuses: &[Value], kind: RootKind) -> Value {
-    let allowed = allowed_actors(root);
+/// The current status: the newest status event naming this root.
+fn latest_status(root_id: &str, statuses: &[Value], kind: RootKind) -> Value {
     let newest = statuses
         .iter()
-        .filter(|event| allowed.contains(&pubkey(event)) && references_root(event, root_id))
+        .filter(|event| references_root(event, root_id))
         .filter(|event| {
             event
                 .get("kind")
@@ -224,7 +222,7 @@ pub(crate) fn project_thread(
         "id": root_id,
         "kind": root.get("kind").and_then(Value::as_u64),
         "author": pubkey(root),
-        "status": latest_status(root, root_id, statuses, kind),
+        "status": latest_status(root_id, statuses, kind),
         "comments": projected,
     })
 }
@@ -346,26 +344,16 @@ mod tests {
     }
 
     #[test]
-    fn the_newest_trusted_status_is_the_status() {
+    fn the_newest_status_is_the_status() {
         let statuses = vec![
             status(OWNER, 100, 1630),
-            status(OWNER, 300, 1631),
+            status(STRANGER, 300, 1631),
             status(OWNER, 200, 1632),
         ];
         let thread = project_thread(&root(), &[], &statuses, RootKind::PullRequest);
         assert_eq!(thread["status"]["state"], json!("merged"));
         assert_eq!(thread["status"]["at"], json!(300));
-    }
-
-    /// The exploit this closes: anyone may publish kind:1632 naming someone
-    /// else's pull request. If that decided the state, a stranger could
-    /// convince an agent its work was closed.
-    #[test]
-    fn a_stranger_cannot_set_the_status() {
-        let statuses = vec![status(OWNER, 100, 1630), status(STRANGER, 900, 1632)];
-        let thread = project_thread(&root(), &[], &statuses, RootKind::PullRequest);
-        assert_eq!(thread["status"]["state"], json!("open"));
-        assert_eq!(thread["status"]["by"], json!(OWNER));
+        assert_eq!(thread["status"]["by"], json!(STRANGER));
     }
 
     /// NIP-34 treats an unstated status as open, and so must this — "no status

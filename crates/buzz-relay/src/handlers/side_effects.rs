@@ -569,6 +569,21 @@ pub async fn validate_standard_deletion_event(
         }
         let target_pubkey_bytes =
             hex::decode(parts[1]).map_err(|_| anyhow::anyhow!("invalid pubkey in a-tag"))?;
+        // LOCAL DIVERGENCE (sumit-m/buzz): who deletes a repository is ours to
+        // say (`repo_homes`): its creator, and who maintains the community.
+        if parts[0].parse() == Ok(KIND_GIT_REPO_ANNOUNCEMENT) {
+            let repo = buzz_core::governance::RepoCoordinate {
+                owner: parts[1].to_ascii_lowercase(),
+                name: parts.get(2).copied().unwrap_or_default().to_owned(),
+            };
+            let actor = nostr::PublicKey::from_slice(&actor_bytes)
+                .map_err(|_| anyhow::anyhow!("invalid actor"))?;
+            let scope = Scope::User(tenant.community(), actor);
+            if !state.db.may_delete_repo(scope, &repo).await? {
+                anyhow::bail!(DELETION_TARGET_DENIED);
+            }
+            return Ok(());
+        }
         if target_pubkey_bytes != actor_bytes
             && !state
                 .db

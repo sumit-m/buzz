@@ -595,8 +595,14 @@ async fn classify(
         if old == new {
             continue;
         }
-        let is_ancestor =
-            old != ZERO_OID && new != ZERO_OID && is_ancestor(repo_path, old, new, deadline).await;
+        // LOCAL DIVERGENCE (sumit-m/buzz): a delete asks whether all of the
+        // branch is in the default one.
+        let is_ancestor = old != ZERO_OID
+            && if new == ZERO_OID {
+                is_merged(repo_path, name, old, after, deadline).await
+            } else {
+                is_ancestor(repo_path, old, new, deadline).await
+            };
         updates.push(RefUpdate {
             ref_name: name.clone(),
             kind: UpdateKind::classify(old, new, is_ancestor),
@@ -627,6 +633,49 @@ async fn is_ancestor(
         tokio::time::timeout_at(deadline, cmd.status()).await,
         Ok(Ok(status)) if status.success()
     )
+}
+
+/// LOCAL DIVERGENCE (sumit-m/buzz): whether the default branch, as it is in
+/// `after`, has every change of the branch `name` that ended at `tip`: its
+/// commits, or, as after a squash, what they did. Anything but a yes by
+/// `deadline` is a no.
+async fn is_merged(
+    repo_path: &Path,
+    name: &str,
+    tip: &str,
+    after: &BTreeMap<String, String>,
+    deadline: tokio::time::Instant,
+) -> bool {
+    let Some(default) = answer(repo_path, &["symbolic-ref", "--quiet", "HEAD"], deadline).await
+    else {
+        return false;
+    };
+    let Some(head) = after.get(&default).filter(|_| default != name) else {
+        return false;
+    };
+    if is_ancestor(repo_path, tip, head, deadline).await {
+        return true;
+    }
+    let merged = ["merge-tree", "--write-tree", head, tip];
+    let tree = format!("{head}^{{tree}}");
+    let same = answer(repo_path, &["rev-parse", "--verify", &tree], deadline).await;
+    same.is_some() && same == answer(repo_path, &merged, deadline).await
+}
+
+/// What a Git command that succeeds by `deadline` prints.
+async fn answer(repo_path: &Path, args: &[&str], deadline: tokio::time::Instant) -> Option<String> {
+    let mut cmd = Command::new("git");
+    cmd.args(args)
+        .current_dir(repo_path)
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    super::transport::harden_git_env(&mut cmd);
+    match tokio::time::timeout_at(deadline, cmd.output()).await {
+        Ok(Ok(output)) if output.status.success() => {
+            Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        }
+        _ => None,
+    }
 }
 
 /// Write the cache under `serving_write`, conditioned on `seen`; its new
@@ -1269,6 +1318,56 @@ mod tests {
         .await
         .expect("the ancestry check ends by its deadline");
         assert_eq!(stalled[0].kind, UpdateKind::NonFastForward);
+    }
+
+    /// A branch that was merged or squashed is told from one with work of its
+    /// own, and the default branch itself never counts as merged.
+    #[tokio::test]
+    async fn a_deleted_branch_is_told_from_a_merged_one() {
+        let root = tempfile::TempDir::new().expect("tempdir");
+        let repo = root.path();
+        git(repo, &["init", "--quiet", "-b", "main"]).await;
+        let commit = |file: &'static str| async move {
+            std::fs::write(repo.join(file), file).expect("write a file");
+            git(repo, &["add", "."]).await;
+            let id = ["-c", "user.name=r", "-c", "user.email=r@example.invalid"];
+            git(
+                repo,
+                &[&id[..], &["commit", "--quiet", "-m", file]].concat(),
+            )
+            .await;
+            git(repo, &["rev-parse", "HEAD"]).await
+        };
+        let first = commit("one").await;
+        git(repo, &["checkout", "--quiet", "-b", "own"]).await;
+        let own = commit("two").await;
+        git(repo, &["checkout", "--quiet", "-b", "squashed", "main"]).await;
+        let squashed = commit("three").await;
+        git(repo, &["checkout", "--quiet", "main"]).await;
+        let main = commit("three").await;
+
+        let after = BTreeMap::from([("refs/heads/main".to_string(), main)]);
+        let mut before = after.clone();
+        for (name, tip) in [("merged", first), ("own", own), ("squashed", squashed)] {
+            before.insert(format!("refs/heads/{name}"), tip);
+        }
+        let soon = tokio::time::Instant::now() + Duration::from_secs(10);
+        let kinds: Vec<_> = classify(repo, &before, &after, soon)
+            .await
+            .into_iter()
+            .map(|update| (update.ref_name, update.kind))
+            .collect();
+        let named = |name: &str, kind| (format!("refs/heads/{name}"), kind);
+        assert_eq!(
+            kinds,
+            [
+                named("merged", UpdateKind::DeleteMerged),
+                named("own", UpdateKind::Delete),
+                named("squashed", UpdateKind::DeleteMerged),
+            ]
+        );
+        let gone = classify(repo, &after, &BTreeMap::new(), soon).await;
+        assert_eq!(gone[0].kind, UpdateKind::Delete);
     }
 
     #[test]

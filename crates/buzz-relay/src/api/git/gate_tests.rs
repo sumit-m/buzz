@@ -716,6 +716,9 @@ fn floor_label_max_grant_caps_delegated_pushes_only() {
         !del_case.lands(),
         "push ceiling must block ref deletion even with a manage grant"
     );
+    // LOCAL DIVERGENCE (sumit-m/buzz): a merged branch takes no admin.
+    del_case.updates[0].kind = UpdateKind::DeleteMerged;
+    assert!(del_case.lands(), "a merged branch is anyone's to delete");
 
     // `assemble` consumes the ceiling passed on `Principal` directly rather than
     // recomputing from `policy`: an empty policy with a read ceiling still blocks.

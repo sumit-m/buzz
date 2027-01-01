@@ -9,7 +9,7 @@
 
 use std::collections::HashSet;
 
-use buzz_core::{governance::RepoCoordinate, CommunityId};
+use buzz_core::CommunityId;
 use buzz_datastore_tracing::datastore_span;
 use uuid::Uuid;
 
@@ -158,37 +158,6 @@ impl Db {
         .fetch_all(&mut *conn)
         .await?;
         Ok(rows.into_iter().collect())
-    }
-
-    /// The scope's user's role in the channel `repo` belongs to; `None` when
-    /// they are not in it, or the repository has no channel.
-    ///
-    /// Scope: [`Scope::User`].
-    #[datastore_span(name = "role_at_repo", system = "postgresql")]
-    pub async fn role_at_repo(
-        &self,
-        scope: Scope,
-        repo: &RepoCoordinate,
-    ) -> Result<Option<String>> {
-        let (community, pubkey) = scope.user_key()?;
-        let mut conn = observability::acquire_writer(
-            &self.pool,
-            observability::WriterOperation::Authorization,
-        )
-        .await?;
-        // scope-lint: roster: the caller goes by the role, a writer's included
-        Ok(sqlx::query_scalar(
-            "SELECT m.role::text FROM git_repo_names r JOIN channel_members m \
-               ON m.community_id = r.community_id AND m.channel_id = r.channel_id \
-             WHERE r.community_id = $1 AND r.repo_id = $2 AND r.owner_pubkey = $3 \
-               AND m.pubkey = $4 AND m.removed_at IS NULL",
-        )
-        .bind(community.as_uuid())
-        .bind(&repo.name)
-        .bind(&repo.owner)
-        .bind(pubkey.to_bytes().as_slice())
-        .fetch_optional(&mut *conn)
-        .await?)
     }
 
     /// The channels, of every type, that the scope's user is in.

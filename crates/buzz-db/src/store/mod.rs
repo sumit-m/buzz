@@ -18,10 +18,10 @@ pub mod audit_log;
 pub mod backfill;
 /// Channel lifecycle and metadata persistence.
 pub mod channel;
-/// Opt-in per-channel historical import jobs and batched event writes.
-pub mod channel_import;
 /// Channel membership and roster persistence.
 mod channel_admission;
+/// Opt-in per-channel historical import jobs and batched event writes.
+pub mod channel_import;
 pub mod channel_members;
 /// Community lifecycle and host-map persistence.
 pub mod community;
@@ -84,6 +84,8 @@ mod deleted_reaction_removal_postgres_tests;
 /// Backfill: the home channel id on old moderation rows.
 pub mod moderation_home_backfill;
 
+/// LOCAL DIVERGENCE (sumit-m/buzz): who may create channels and repositories.
+pub mod creation;
 /// Home feed queries.
 pub mod feed;
 /// The governed Git land transaction.
@@ -92,8 +94,6 @@ pub mod git_land;
 pub mod git_repo;
 /// Channels missing their relay-signed discovery events (kinds 39000–39002).
 pub mod group_discovery;
-/// LOCAL DIVERGENCE (sumit-m/buzz): who may create channels and repositories.
-pub mod creation;
 /// LOCAL DIVERGENCE (sumit-m/buzz): guests of a community.
 pub mod guests;
 /// Compact viewer membership projections.
@@ -135,6 +135,9 @@ pub mod relay_operators;
 pub mod reminder;
 /// Replaceable-event persistence and coordinate locking.
 pub mod replaceable;
+/// LOCAL DIVERGENCE (sumit-m/buzz): where repositories are, and who moves and
+/// deletes them.
+pub mod repo_homes;
 /// NIP-SL schedule state and its conditional transitions.
 pub mod scheduled_send;
 /// Postgres full-text message and profile search.

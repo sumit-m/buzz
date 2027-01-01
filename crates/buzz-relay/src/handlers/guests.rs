@@ -18,17 +18,18 @@ use buzz_core::filter::filters_match;
 use buzz_core::governance::RepoCoordinate;
 use buzz_core::kind::{
     event_kind_u32, KIND_AGENT_PRESENCE, KIND_AGENT_PROFILE, KIND_CHANNEL_PINS, KIND_DELETION,
-    KIND_DM_HIDE, KIND_DM_VISIBILITY, KIND_EMOJI_ENTRY, KIND_EMOJI_LIST, KIND_EMOJI_SET,
-    KIND_HUDDLE_PARTICIPANT_JOINED, KIND_HUDDLE_PARTICIPANT_LEFT, KIND_MEMBER_ADDED_NOTIFICATION,
-    KIND_MEMBER_REMOVED_NOTIFICATION, KIND_NIP29_GROUP_ADMINS, KIND_NIP29_GROUP_MEMBERS,
-    KIND_NIP29_GROUP_METADATA, KIND_NIP29_GROUP_ROLES, KIND_NIP29_JOIN_REQUEST,
-    KIND_NIP29_LEAVE_REQUEST, KIND_NIP29_PUT_USER, KIND_NIP29_REMOVE_USER,
+    KIND_DM_ADD_MEMBER, KIND_DM_HIDE, KIND_DM_VISIBILITY, KIND_EMOJI_ENTRY, KIND_EMOJI_LIST,
+    KIND_EMOJI_SET, KIND_HUDDLE_PARTICIPANT_JOINED, KIND_HUDDLE_PARTICIPANT_LEFT,
+    KIND_MEMBER_ADDED_NOTIFICATION, KIND_MEMBER_REMOVED_NOTIFICATION, KIND_NIP29_GROUP_ADMINS,
+    KIND_NIP29_GROUP_MEMBERS, KIND_NIP29_GROUP_METADATA, KIND_NIP29_GROUP_ROLES,
+    KIND_NIP29_JOIN_REQUEST, KIND_NIP29_LEAVE_REQUEST, KIND_NIP29_PUT_USER, KIND_NIP29_REMOVE_USER,
     KIND_NIP43_LEAVE_REQUEST, KIND_NIP43_MEMBERSHIP_LIST, KIND_PRESENCE_UPDATE, KIND_PROFILE,
     KIND_REACTION, KIND_READ_STATE, KIND_SCHEDULE_INSTRUCTION, KIND_SYSTEM_MESSAGE,
     KIND_THREAD_SUMMARY, KIND_THREAD_WINDOW_BOUNDS, KIND_USER_STATUS, KIND_VERIFIED_PROFILE,
     KIND_WINDOW_BOUNDS, KIND_WORKFLOW_DEF,
 };
 use buzz_core::{CommunityId, StoredEvent, TenantContext};
+use buzz_db::repo_homes::AtRepo;
 use buzz_db::Scope;
 use nostr::{Alphabet, Event, EventBuilder, Filter, Keys, PublicKey, SingleLetterTag};
 use serde::Deserialize as _;
@@ -43,6 +44,10 @@ use crate::state::AppState;
 
 /// What a guest is told when they send something.
 pub(crate) const READ_ONLY: &str = "restricted: guests can only read";
+
+/// What someone outside a repository's channel is told when they send a
+/// review, a task or a comment there.
+const NOT_IN_CHANNEL: &str = "restricted: only people in this repository's channel can do that";
 
 /// The kinds a guest may send outside channels: their profile, read marks and
 /// settings, online state, leaving a channel or the community, and putting a
@@ -80,13 +85,39 @@ fn place_of(kind: u32, event: &Event) -> Option<Place> {
 
 /// The repository that a review, a task or a comment on one names.
 fn named_repository(event: &Event) -> Option<RepoCoordinate> {
-    if !buzz_db::git_comments::needs_check(event) {
-        return None;
+    named_repositories(event).next()
+}
+
+fn named_repositories(event: &Event) -> impl Iterator<Item = RepoCoordinate> + '_ {
+    let filed = buzz_db::git_comments::needs_check(event);
+    event
+        .tags
+        .iter()
+        .filter(move |_| filed)
+        .filter_map(|tag| match tag.as_slice() {
+            [name, coordinate, ..] if name == "a" => coordinate.parse().ok(),
+            _ => None,
+        })
+}
+
+/// Every repository that a review, a task or a comment goes to: those it
+/// names, and those of the events it answers.
+async fn repositories_reached(
+    state: &AppState,
+    tenant: &TenantContext,
+    event: &Event,
+) -> buzz_db::Result<Vec<RepoCoordinate>> {
+    let mut reached: Vec<RepoCoordinate> = named_repositories(event).collect();
+    if buzz_db::git_comments::needs_check(event) {
+        let answered = super::side_effects::extract_target_event_ids(event);
+        if !answered.is_empty() {
+            let scope = Scope::Home(tenant.community());
+            let named = state.db.repos_of_events(scope, &answered).await?;
+            reached.extend(named.iter().filter_map(|repo| repo.parse().ok()));
+        }
     }
-    event.tags.iter().find_map(|tag| match tag.as_slice() {
-        [name, coordinate, ..] if name == "a" => coordinate.parse().ok(),
-        _ => None,
-    })
+    reached.dedup();
+    Ok(reached)
 }
 
 /// [`place_of`] what a reaction or a deletion is about.
@@ -112,10 +143,11 @@ async fn place_of_target(
     }))
 }
 
-/// Refuse what the sender may not send as a guest: of the community, whatever
-/// belongs to no channel they are more than a guest in; of a channel, reviews
-/// and tasks in its repositories. Other sends to a channel meet its roles in
-/// [`super::ingest::may_post`]. Fails closed on a database error.
+/// Refuse what the sender may not send as a guest of the community, whatever
+/// belongs to no channel they are more than a guest in; and reviews, tasks and
+/// comments in a repository from whoever doesn't take part in its channel.
+/// Other sends to a channel meet its roles in [`super::ingest::may_post`].
+/// Fails closed on a database error.
 pub(crate) async fn enforce_guest_writes(
     state: &AppState,
     tenant: &TenantContext,
@@ -130,10 +162,16 @@ pub(crate) async fn enforce_guest_writes(
         .is_guest_cached(tenant.community(), pubkey.as_bytes())
         .await
         .map_err(role_unknown)?;
-    if !community_guest && named_repository(event).is_none() {
+    let repositories = repositories_reached(state, tenant, event)
+        .await
+        .map_err(role_unknown)?;
+    for repo in &repositories {
+        refuse_at_repository(state, tenant, repo, pubkey, community_guest).await?;
+    }
+    if !community_guest || !repositories.is_empty() {
         return Ok(());
     }
-    if may_send(state, tenant, kind, event, pubkey, community_guest)
+    if may_send(state, tenant, kind, event, pubkey)
         .await
         .map_err(role_unknown)?
     {
@@ -147,16 +185,35 @@ fn role_unknown(error: buzz_db::DbError) -> IngestError {
     IngestError::Internal(format!("error: internal error checking role: {error}"))
 }
 
+async fn refuse_at_repository(
+    state: &AppState,
+    tenant: &TenantContext,
+    repo: &RepoCoordinate,
+    pubkey: &PublicKey,
+    community_guest: bool,
+) -> Result<(), IngestError> {
+    let scope = Scope::User(tenant.community(), *pubkey);
+    let refused = match state.db.at_repo(scope, repo).await.map_err(role_unknown)? {
+        AtRepo::NoChannel => community_guest.then_some(READ_ONLY),
+        AtRepo::Outside => Some(NOT_IN_CHANNEL),
+        AtRepo::In(role) => {
+            (!super::ingest::role_may_post(Some(&role), ChannelWrite::Chat)).then_some(READ_ONLY)
+        }
+    };
+    refused.map_or(Ok(()), |reason| Err(IngestError::AuthFailed(reason.into())))
+}
+
+/// Whether a guest of the community may send `event`, by their role where it
+/// belongs.
 async fn may_send(
     state: &AppState,
     tenant: &TenantContext,
     kind: u32,
     event: &Event,
     pubkey: &PublicKey,
-    community_guest: bool,
 ) -> buzz_db::Result<bool> {
     let place = match kind {
-        KIND_WORKFLOW_DEF => None,
+        KIND_WORKFLOW_DEF | KIND_DM_ADD_MEMBER => None,
         KIND_REACTION | KIND_DELETION => place_of_target(state, tenant, event).await?,
         _ => place_of(kind, event),
     };
@@ -181,16 +238,14 @@ async fn may_send(
                 .await?
         }
         Some(Place::Repository(repo)) => {
-            state
-                .db
-                .role_at_repo(Scope::User(tenant.community(), *pubkey), repo)
-                .await?
+            let scope = Scope::User(tenant.community(), *pubkey);
+            match state.db.at_repo(scope, repo).await? {
+                AtRepo::In(role) => Some(role),
+                AtRepo::NoChannel | AtRepo::Outside => None,
+            }
         }
     };
-    Ok(match role {
-        Some(role) => super::ingest::role_may_post(Some(&role), ChannelWrite::Chat),
-        None => !community_guest,
-    })
+    Ok(role.is_some_and(|role| super::ingest::role_may_post(Some(&role), ChannelWrite::Chat)))
 }
 
 /// Kinds that say who is in a channel, or came and went. A system message

@@ -71,6 +71,16 @@ while read -r old_oid new_oid ref_name; do
         if git merge-base --is-ancestor "$old_oid" "$new_oid" 2>/dev/null; then
             IS_ANCESTOR="true"
         fi
+    # LOCAL DIVERGENCE (sumit-m/buzz): a deleted branch counts as merged when
+    # the default branch has its commits, or when merging it would change
+    # nothing there, as after a squash. Any error counts as not merged.
+    elif [ "$old_oid" != "$ZERO" ] && [ "$ref_name" != "$(git symbolic-ref --quiet HEAD)" ]; then
+        if git merge-base --is-ancestor "$old_oid" HEAD 2>/dev/null; then
+            IS_ANCESTOR="true"
+        elif TREE=$(git merge-tree --write-tree HEAD "$old_oid" 2>/dev/null) &&
+            [ "$TREE" = "$(git rev-parse --quiet --verify 'HEAD^{tree}')" ]; then
+            IS_ANCESTOR="true"
+        fi
     fi
 
     # JSON entry for request body.

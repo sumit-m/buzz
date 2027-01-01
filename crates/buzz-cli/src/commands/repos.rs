@@ -452,10 +452,9 @@ async fn cmd_protect_remove(
 /// Bind (or rebind) a repository to a channel.
 ///
 /// The relay's pin is the binding; the announcement's `buzz-channel` tag
-/// only seeds it. A bound repository moves by a governed bind (an admin of
-/// both channels), which is the result; its announcement is then
-/// republished to name the new channel, and a failure there is only a
-/// warning, since the move has committed. An unbound repository
+/// only seeds it. A bound repository moves by a governed bind, which is the
+/// result; its announcement is then republished to name the new channel, and
+/// a failure there is only a warning, since the move has committed. An unbound repository
 /// (issue #3527) just gains the tag, which pins it. The UUID is checked for
 /// shape here; channel existence and roles are the relay's.
 async fn cmd_bind_repo(client: &BuzzClient, repo_id: &str, channel: &str) -> Result<(), CliError> {

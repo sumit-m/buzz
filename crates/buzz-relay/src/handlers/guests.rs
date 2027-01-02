@@ -499,11 +499,15 @@ fn in_channel(kind: u32, event: &Event) -> bool {
             .any(|tag| matches!(tag.as_slice(), [name, _, ..] if name == "h"))
 }
 
-/// "Joined", "left" and the like, which name people of the channel.
+/// "Joined", "left", "made an owner" and the like, which name people of the
+/// channel.
 fn is_member_notice(event: &Event) -> bool {
     serde_json::from_str::<Value>(&event.content)
         .ok()
-        .and_then(|notice| Some(notice.get("type")?.as_str()?.starts_with("member_")))
+        .and_then(|notice| {
+            let kind = notice.get("type")?.as_str()?;
+            Some(kind.starts_with("member_") || kind == "owner_granted")
+        })
         .unwrap_or(true)
 }
 
@@ -902,6 +906,7 @@ mod tests {
             "member_left",
             "member_removed",
             "member_added",
+            "owner_granted",
         ] {
             assert!(view.show(&notice(hidden)).is_none(), "{hidden}");
         }

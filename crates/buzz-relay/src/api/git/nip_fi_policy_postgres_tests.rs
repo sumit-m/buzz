@@ -32,7 +32,7 @@ use nostr::{Event, EventBuilder, Keys, Kind, Tag};
 use tower::ServiceExt as _;
 
 use crate::api::git::authority::test_grants;
-use crate::api::git::manifest::{Manifest, MANIFEST_VERSION};
+use crate::api::git::manifest::{digest_of_manifest_key, Manifest, RepoScope, MANIFEST_VERSION};
 use crate::api::git::store::GitStore;
 use crate::conformance::open_git_auth_jsonl_sink;
 use crate::nip_fi_config::NipFiCommunities;
@@ -361,15 +361,16 @@ impl Fixture {
         let bytes = manifest
             .canonical_bytes()
             .expect("manifest canonical bytes");
+        // LOCAL DIVERGENCE (sumit-m/buzz): objects are kept by repository.
+        let scope = RepoScope::new(self.community, &owner_hex, repo_name).expect("scope");
         let key = self
             .state
             .git_store
-            .put_manifest(&bytes)
+            .put_manifest(&scope, &bytes)
             .await
             .expect("put manifest");
-        let digest = key
-            .strip_prefix("manifests/")
-            .expect("manifests/ prefix")
+        let digest = digest_of_manifest_key(&key)
+            .expect("manifest key")
             .to_string();
 
         sqlx::query(
